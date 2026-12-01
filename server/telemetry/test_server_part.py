@@ -124,7 +124,7 @@ class ManifestTests(TestCase):
                                    package_url='https://example.com/nodeverse.zip')
         self.upload('content-2026.11.19')
         page = self.client.get('/staff/download/')
-        self.assertContains(page, 'NODEVERSE 0.3.1')
+        self.assertContains(page, '코딱지 0.3.1')
         self.assertContains(page, 'https://example.com/nodeverse.zip')
         self.assertContains(page, '/api/game/manifest?channel=windows-stable')
         self.assertContains(page, 'content-2026.11.19.pck')
@@ -376,9 +376,14 @@ class LiveApiTests(TestCase):
         rows = [(r['code'], r['kind'], r['member']['name'] if r['member'] else None) for r in page.context['rows'] if r['code'] in ('SQL01', 'ST01')]
         self.assertEqual(rows, [('SQL01', 'attempt_succeeded', 'player7'), ('ST01', 'attempt_started', None), ('SQL01', 'hint_used', 'player7')])
         self.assertContains(page, f'/staff/members/{account.player_id}/#play')
-        self.assertContains(page, '미가입 기기')
+        self.assertContains(page, '게스트 · stranger')
         only = self.client.get(f'/staff/events/?member={account.player_id}&kind=hint_used')
         self.assertEqual([r['kind'] for r in only.context['rows']], ['hint_used'])
+        guests = self.client.get('/staff/events/?who=guest')
+        self.assertEqual([r['raw_player'] for r in guests.context['rows'] if r['code'] in ('SQL01', 'ST01')], ['stranger-device'])
+        members_only = self.client.get('/staff/events/?who=member')
+        self.assertEqual({r['member']['name'] for r in members_only.context['rows'] if r['code'] in ('SQL01', 'ST01')}, {'player7'})
+        self.assertEqual(self.client.get(f'/staff/events/?who=guest&member={account.player_id}').context['rows'], [])
         events.delete_many({'_id': {'$in': ids}})
 
     def test_overview_counts_pipeline_play_of_members(self):
@@ -408,6 +413,107 @@ class LiveApiTests(TestCase):
         self.assertEqual(self.client.get('/staff/games/?game_id=ST01&category=structures').status_code, 200)
         self.assertEqual(self.client.get('/staff/players/').status_code, 200)
         events.delete_many({'_id': {'$in': [d['_id'] for d in docs]}})
+
+    def pipeline_run(self, prefix, player, run, start, rows):
+        """Insert one pipeline run: rows are (event_type, attempt_id or None, details), one second apart."""
+        base = {'player_id': player, 'minigame_id': 'ST03', 'session_id': run + '-s', 'run_id': run, 'content_version': 'base'}
+        docs = [{**base, '_id': f'{prefix}-{n}', 'sequence': n, 'event_type': kind, 'attempt_id': att and f'{prefix}-{att}',
+                 'details': details, 'occurred_at': start + timedelta(seconds=n)} for n, (kind, att, details) in enumerate(rows, 1)]
+        database().pipeline_learning_events.insert_many(docs)
+        return [d['_id'] for d in docs]
+
+    def register_player(self, name, install):
+        cache.clear()
+        self.client.post('/api/game/auth/register', json.dumps({'username': name, 'password': 'secret-pass',
+                                                                'install_id': install}), content_type='application/json')
+
+    def test_pipeline_replay_restart_and_practice(self):
+        self.register_player('player3', 'inst-rp-3')
+        now = timezone.now()
+        lv = lambda n: {'level': n}
+        ids = []
+        # Run 1 (yesterday-ish): level 1 failed after a wrong push, R, level 1 cleared, level 1 practised again
+        # after clearing (not a restart), level 2 cleared, completed; then old-build "다시 하기" reopens level 2
+        # in the same, completed run (counts as replay, not restart).
+        ids += self.pipeline_run('rp1', 'inst-rp-3', 'run-rp-1', now - timedelta(hours=2), [
+            ('problem_started', None, {}),
+            ('attempt_started', 'a1', lv(1)), ('operation_failed', 'a1', {'operation': 'push', 'failure_reason': 'full'}),
+            ('attempt_failed', 'a1', {'failure_reason': 'reset'}),
+            ('attempt_started', 'a2', lv(1)), ('operation_succeeded', 'a2', {'operation': 'push'}), ('attempt_succeeded', 'a2', {}),
+            ('attempt_started', 'a3', lv(1)), ('operation_succeeded', 'a3', {'operation': 'push'}), ('attempt_succeeded', 'a3', {}),
+            ('attempt_started', 'a4', lv(2)), ('operation_succeeded', 'a4', {'operation': 'pop'}), ('attempt_succeeded', 'a4', {}),
+            ('problem_completed', None, {}),
+            ('attempt_started', 'a5', lv(2)), ('operation_succeeded', 'a5', {'operation': 'pop'}), ('attempt_succeeded', 'a5', {}),
+        ])
+        # Run 2 (new run after completion, the fixed game): a replay of a completed game, no restart.
+        ids += self.pipeline_run('rp2', 'inst-rp-3', 'run-rp-2', now - timedelta(hours=1), [
+            ('problem_started', None, {}), ('attempt_started', 'b1', lv(1)), ('operation_succeeded', 'b1', {'operation': 'push'}),
+            ('attempt_succeeded', 'b1', {}),
+        ])
+        try:
+            self.client.force_login(self.admin)
+            page = self.client.get('/staff/')
+            learning = page.context['learning']
+            self.assertEqual(learning['runs'], 2)
+            # restart only for the R after a failed attempt (run 1); practice and the post-completion attempt are not
+            self.assertEqual(learning['retry_runs'], 1)
+            # run 1 played on after completing, run 2 follows run 1's completion: both are 다시 하기
+            self.assertEqual(learning['replay_runs'], 2)
+            # 1 wrong of 6 operations; resets are not operations
+            self.assertEqual((learning['wrong_ops'], learning['ops'], learning['wrong_rate']), (1, 6, 16.7))
+            st03 = next(g for g in page.context['catalog']['games'] if g['code'] == 'ST03')
+            self.assertEqual((st03['retries'], st03['replays'], st03['wrong_rate']), (1, 2, 16.7))
+            first = min(page.context['filter'].mongo_runs, key=lambda r: r.started_at)
+            self.assertFalse(first.is_replay)  # no earlier run; counted from its own post-completion attempt
+            games = self.client.get('/staff/games/?category=structures')
+            self.assertContains(games, '오답률')
+            self.assertNotContains(games, '<th>연산 성공률</th>')
+        finally:
+            database().pipeline_learning_events.delete_many({'_id': {'$in': ids}})
+
+    def test_pipeline_coding_test_and_token_clicks_are_not_in_wrong_rate(self):
+        self.register_player('player2', 'inst-ct-2')
+        now = timezone.now()
+        typing = [('problem_started', None, {'level': 1, 'mode': 'coding_test'}), ('attempt_started', 'd1', {'level': 1}),
+                  *[('operation_succeeded', 'd1', {'operation': 'token_click'})] * 5,
+                  ('operation_failed', 'd1', {'operation': 'submit_wrong', 'failure_reason': 'mismatch'})]
+        ids = self.pipeline_run('ct1', 'inst-ct-2', 'run-ct-1', now - timedelta(hours=1), typing)
+        try:
+            self.client.force_login(self.admin)
+            page = self.client.get('/staff/')
+            learning = page.context['learning']
+            self.assertEqual((learning['wrong_ops'], learning['ops'], learning['wrong_rate']), (0, 0, None))
+            game = next(g for g in page.context['catalog']['games'] if g['code'] == 'ST03')
+            self.assertIsNone(game['wrong_rate'])  # shown as —, not 100%
+            # the failure is still listed among repeated failure causes
+            self.assertEqual(learning['failures'], [{'operation': 'submit_wrong', 'reason': 'mismatch', 'count': 1}])
+            # a token click outside the coding test is not judged either
+            ids += self.pipeline_run('ct2', 'inst-ct-2', 'run-ct-2', now - timedelta(minutes=30), [
+                ('problem_started', None, {}), ('attempt_started', 'e1', {'level': 1}),
+                ('operation_succeeded', 'e1', {'operation': 'token_click'}),
+                ('operation_failed', 'e1', {'operation': 'wrong_move', 'failure_reason': 'x'}),
+                ('operation_succeeded', 'e1', {'operation': 'good_move'})])
+            learning = self.client.get('/staff/').context['learning']
+            self.assertEqual((learning['wrong_ops'], learning['ops'], learning['wrong_rate']), (1, 2, 50.0))
+        finally:
+            database().pipeline_learning_events.delete_many({'_id': {'$in': ids}})
+
+    def test_pipeline_replay_ignores_other_players(self):
+        self.register_player('player6', 'inst-rp-6')
+        self.register_player('player8', 'inst-rp-8')
+        now = timezone.now()
+        done = [('problem_started', None, {}), ('attempt_started', 'c1', {'level': 1}), ('attempt_succeeded', 'c1', {}),
+                ('problem_completed', None, {})]
+        ids = self.pipeline_run('op1', 'inst-rp-8', 'run-op-1', now - timedelta(days=40), done)  # before the window
+        ids += self.pipeline_run('op2', 'inst-rp-6', 'run-op-2', now - timedelta(hours=1), done)
+        ids += self.pipeline_run('op3', 'inst-rp-8', 'run-op-3', now - timedelta(minutes=30), done)
+        try:
+            self.client.force_login(self.admin)
+            learning = self.client.get('/staff/').context['learning']
+            # player6's run is a first completion; player8's run follows its own completion from 40 days ago
+            self.assertEqual((learning['runs'], learning['replay_runs'], learning['retry_runs']), (2, 1, 0))
+        finally:
+            database().pipeline_learning_events.delete_many({'_id': {'$in': ids}})
 
     def test_overview_skips_pipeline_runs_already_in_legacy_collections(self):
         cache.clear()

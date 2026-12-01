@@ -4,6 +4,7 @@ Only exact execution IDs (case insensitive) classify records. Never infer an ID
 from a title, legacy topic, or an operation. No ingestion/storage contract changes.
 """
 from collections import Counter
+from .learning import is_retry_run, is_replay_run, judged_operations
 
 AREAS = [('structures', '자료구조'), ('algorithms', '알고리즘'), ('sql', 'SQL'), ('data', '데이터 탐색')]
 GAMES = [
@@ -32,8 +33,22 @@ GAMES = [
     ('DATA03', 'data', '대표값 실험실', '기술 통계', '평균·중앙값·범위와 이상치'),
     ('DATA04', 'data', '차트 관측소', '데이터 시각화', '막대·선·산점도와 결론'),
 ]
-CATALOG = {code: dict(code=code, area=area, title=title, concept=concept, goal=goal)
+# 사람에게 보여 줄 분류 태그 (게임 learning_catalog.gd 의 기획 ID 와 같다: 메뉴 카드와 게임 안 제목에 나오는 값).
+# 화면 표시에만 쓴다. 저장·집계·필터·내보내기의 키는 계속 실행 ID(code)다.
+TAGS = {
+    'ST01': 'DS-01', 'ST02': 'DS-02', 'ST03': 'DS-03', 'ST04': 'DS-04', 'ST05': 'DS-05',
+    'DS09': 'DS-06', 'ST07': 'DS-07', 'ST08': 'DS-08', 'DS10': 'DS-09', 'ST10': '보너스',
+    'ALG02': 'AL-01', 'ALG01': 'AL-02', 'ALG03': 'AL-03', 'ST06': 'AL-04', 'ST09': 'AL-05', 'ALG04': 'AL-06',
+    'SQL01': 'SQ-01', 'SQL02': 'SQ-02', 'SQL03': 'SQ-03', 'SQL04': 'SQ-04',
+    'DATA02': 'DA-01', 'DATA01': 'DA-02', 'DATA03': 'DA-03', 'DATA04': 'DA-04',
+}
+CATALOG = {code: dict(code=code, tag=TAGS[code], area=area, title=title, concept=concept, goal=goal)
            for code, area, title, concept, goal in GAMES}
+
+
+def tag_for(code):
+    """화면용 태그. 목록에 없는 ID 는 그대로 보여 준다 (추측해서 바꾸지 않는다)."""
+    return TAGS.get(str(code).upper(), code)
 
 
 def game_for(task_id):
@@ -69,11 +84,18 @@ def report(runs, events):
                     in_progress=states['in_progress'], players=len({r.session.player_id for r in items}),
                     completion_rate=round(100 * states['completed'] / len(items), 1) if items else None,
                     avg_seconds=round(sum(times) / len(times), 1) if times else None,
-                    timed_completed=len(times), retries=sum(r.attempts.count() > 1 for r in items),
+                    timed_completed=len(times), retries=sum(is_retry_run(list(r.attempts.all()), list(r.events.all())) for r in items),
                     hints=kinds['hint'], failures=kinds['operation_failed'],
                     operation_rate=round(100 * kinds['operation_succeeded'] / operations, 1) if operations else None)
 
-    games = [{**game, **metrics(buckets[code])} for code, game in CATALOG.items()]
+    def game_metrics(items):
+        # Per game only (not per area): 오답률 from operation events, 다시 하기 runs. retries stays = 재시작.
+        judged = [judged_operations(list(r.events.all())) for r in items]
+        wrong, ops = sum(w for w, _ in judged), sum(t for _, t in judged)
+        return dict(wrong_ops=wrong, ops=ops, wrong_rate=round(100 * wrong / ops, 1) if ops else None,
+                    replays=sum(is_replay_run(r, list(r.attempts.all()), list(r.events.all())) for r in items))
+
+    games = [{**game, **metrics(buckets[code]), **game_metrics(buckets[code])} for code, game in CATALOG.items()]
     areas = []
     for key, label in AREAS:
         group = [g for g in games if g['area'] == key]

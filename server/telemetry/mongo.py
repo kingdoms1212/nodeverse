@@ -37,6 +37,7 @@ def initialize_indexes():
     db.game_problems.create_index([('task_id', 1), ('content_version', 1)], unique=True)
     db.problem_runs.create_index([('session_id', 1), ('started_at', 1)])
     db.problem_runs.create_index([('task_id', 1), ('started_at', 1)])
+    db.problem_runs.create_index([('started_at', 1)])  # period-limited session lookup (load_snapshot)
     db.solution_attempts.create_index([('run_id', 1), ('number', 1)], unique=True)
     db.gameplay_events.create_index([('session_id', 1), ('sequence', 1)], unique=True)
     db.gameplay_events.create_index([('run_id', 1), ('occurred_at', 1)])
@@ -45,6 +46,11 @@ def initialize_indexes():
     db.rt_minigame_1m.create_index([('window_start', 1)])
     db.rt_alerts.create_index([('window_start', 1)])
     db.rt_updates.create_index([('window_start', 1)])
+    # Raw learning events (pipeline writes them, staff screens read them): member page, events tab, overview.
+    db.pipeline_learning_events.create_index([('player_id', 1), ('occurred_at', -1)])
+    db.pipeline_learning_events.create_index([('occurred_at', -1)])
+    db.pipeline_learning_events.create_index([('minigame_id', 1), ('occurred_at', -1)])
+    db.pipeline_learning_events.create_index([('run_id', 1)])
 
 
 def normalized(value):
@@ -139,12 +145,32 @@ class Records(list):
         return Records(getattr(record, field) if flat else (getattr(record, field),) for record in self)
 
 
+def run_from_document(doc):
+    """TaskRun from a problem_runs document.
+
+    The pipeline marks a run completed with ended_at but leaves active_ms empty. Until it fills it in,
+    use started_at -> ended_at, the same rule the raw-event path uses (pipeline_events), so both
+    paths report the same solve time. Pauses are not reported by the game, so they are included.
+    """
+    run = from_document(TaskRun, doc)
+    if run.status == 'completed' and run.active_ms is None and run.started_at and run.ended_at and run.ended_at >= run.started_at:
+        run.active_ms = int((run.ended_at - run.started_at).total_seconds() * 1000)
+    return run
+
+
 def load_snapshot(members, start, end, filters):
     """Two time scopes: event window and started-run cohort followed to current outcome."""
     member_map = {str(member.pk): member for member in members}
     db = database()
+    # Period limit: read only the sessions that have a run started or an event in the window (both looked up
+    # by time indexes), not every session of every player. Runs and events outside the window were never used
+    # except to follow a cohort run's later outcome, and those runs' sessions are in this set by definition.
+    window = {'$gte': start, '$lt': end}
+    session_ids = set(db.problem_runs.distinct('session_id', {'started_at': window}))
+    session_ids.update(db.gameplay_events.distinct('session_id', {'occurred_at': window}))
     sessions = {doc['_id']: from_document(PlaySession, doc) for doc in db.game_sessions.find({
-        'player_id': {'$in': list(member_map)}, **({'topic': filters['topic']} if filters['topic'] else {})})}
+        '_id': {'$in': sorted(session_ids)}, 'player_id': {'$in': list(member_map)},
+        **({'topic': filters['topic']} if filters['topic'] else {})})}
     problem_query = {key: filters[key] for key in ('task_id', 'content_version') if filters[key]}
     catalog_filter = bool(filters.get('category') or filters.get('game_id'))
     if catalog_filter:
@@ -159,14 +185,14 @@ def load_snapshot(members, start, end, filters):
     if filters['task_id'] or filters['content_version'] or catalog_filter:
         matching_session_ids = set(db.problem_runs.distinct('session_id', run_query))
     cohort_docs = list(db.problem_runs.find({**run_query, 'started_at': {'$gte': start, '$lt': end}}))
-    runs = {doc['_id']: from_document(TaskRun, doc) for doc in cohort_docs}
+    runs = {doc['_id']: run_from_document(doc) for doc in cohort_docs}
     event_query = {'session_id': {'$in': list(sessions)}, 'occurred_at': {'$gte': start, '$lt': end}}
     if filters['task_id'] or filters['content_version'] or catalog_filter:
         event_query['run_id'] = {'$in': db.problem_runs.distinct('_id', run_query)}
     window_events = list(db.gameplay_events.find(event_query))
     extra_run_ids = {doc.get('run_id') for doc in window_events} - {None} - set(runs)
     for doc in db.problem_runs.find({'_id': {'$in': list(extra_run_ids)}}):
-        runs[doc['_id']] = from_document(TaskRun, doc)
+        runs[doc['_id']] = run_from_document(doc)
     missing_problem_ids = {str(run.task_id) for run in runs.values()} - set(problems)
     for doc in db.game_problems.find({'_id': {'$in': list(missing_problem_ids)}}):
         problems[doc['_id']] = from_document(LearningTask, doc)
@@ -200,14 +226,64 @@ def load_snapshot(members, start, end, filters):
         if event.attempt_id and str(event.attempt_id) in attempts:
             event.attempt = attempts[str(event.attempt_id)]
     # Real game play arrives only in pipeline_learning_events; add it to the same analytics.
-    from .pipeline_events import analytics_snapshot
+    from .pipeline_events import analytics_snapshot, completion_times
     p_sessions, _, p_events, p_cohort = analytics_snapshot(members, start, end, filters)
+    cohort = [runs[doc['_id']] for doc in cohort_docs]
+    mark_replays([*cohort, *p_cohort], problems, end, completion_times)
     return (
         Records([*(session for key, session in sessions.items() if start <= session.started_at < end
                    and (matching_session_ids is None or key in matching_session_ids)), *p_sessions.values()]),
         Records([*(events[doc['_id']] for doc in window_events), *p_events]),
-        Records([*(runs[doc['_id']] for doc in cohort_docs), *p_cohort]),
+        Records([*cohort, *p_cohort]),
     )
+
+
+def game_key(task_id):
+    """Catalog code of a task ID (any content version), or the upper-cased ID when it is not in the catalog."""
+    from .catalog import game_for
+    game = game_for(task_id)
+    return game['code'] if game else str(task_id or '').upper()
+
+
+def mark_replays(runs, problems, end, pipeline_completions):
+    """Set run.is_replay: the same player had already completed the same game in an earlier run.
+
+    Earlier means a completed run whose end is at or before this run's start; it may be before the
+    selected window, so completions are looked up up to `end` regardless of the start date. Both stores
+    are read once per page: problem_runs (legacy and projected runs) and pipeline problem_completed events.
+    """
+    for run in runs:
+        run.is_replay = False
+    if not runs:
+        return
+    players = {str(run.session.player.pk) for run in runs}
+    codes = {game_key(run.task.task_id) for run in runs}
+    first = {}
+
+    def seen(player, code, at):  # keep the earliest completion per (player, game)
+        key = (player, code)
+        if at is not None and code in codes and (key not in first or at < first[key]):
+            first[key] = at
+
+    db = database()
+    # Earlier completions can be in sessions before the selected window: look up the players' session owners
+    # directly (ids only, index player_id+started_at) instead of the window's sessions.
+    owner = {doc['_id']: str(doc['player_id']) for doc in db.game_sessions.find(
+        {'player_id': {'$in': sorted(players)}, 'started_at': {'$lt': end}}, {'player_id': 1})}
+    if owner:
+        done = list(db.problem_runs.find({'status': 'completed', 'session_id': {'$in': list(owner)}, 'ended_at': {'$lt': end}},
+                                         {'session_id': 1, 'task_id': 1, 'ended_at': 1}))
+        missing = {doc['task_id'] for doc in done} - set(problems)
+        task_ids = {key: task.task_id for key, task in problems.items()}
+        if missing:
+            task_ids.update({doc['_id']: doc.get('task_id') for doc in db.game_problems.find({'_id': {'$in': list(missing)}}, {'task_id': 1})})
+        for doc in done:
+            seen(owner[doc['session_id']], game_key(task_ids.get(doc['task_id'])), doc.get('ended_at'))
+    for player, code, at in pipeline_completions(players, codes, end):
+        seen(player, code, at)
+    for run in runs:
+        at = first.get((str(run.session.player.pk), game_key(run.task.task_id)))
+        run.is_replay = at is not None and at <= run.started_at
 
 
 class MongoAvailabilityMiddleware:

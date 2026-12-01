@@ -31,6 +31,12 @@ MAX_BODY_BYTES = 16 * 1024
 DLQ_RAW_BYTES = 4096
 
 app = FastAPI(title="NODEVERSE ingestion API")
+from offline.api import router as offline_router
+app.include_router(offline_router)
+from pymongo.errors import PyMongoError
+@app.exception_handler(PyMongoError)
+async def unavailable_store(request,exc):
+    return JSONResponse(status_code=503,content={'detail':'receipt store unavailable; retain local data and retry'},headers={'Retry-After':'5'})
 _producer = None
 _lock = threading.Lock()
 
@@ -51,7 +57,7 @@ def producer():
 
 
 def _poll_forever(p):
-    # A dead poller would silently turn every request into a 12 s timeout (PL-4): never let it exit.
+    # A dead poller would silently turn every request into a delivery timeout (PL-4): never let it exit.
     while True:
         try:
             p.poll(0.05)
@@ -62,7 +68,7 @@ def _poll_forever(p):
 def send(topic: str, key: str | None, value: dict, timeout: float | None = None) -> None:
     """Produce one record and block until the broker acknowledges it (acks=all). Raises on failure."""
     p = producer()
-    # PL-3/BN-9: a request thread waits at most KAFKA_DELIVERY_TIMEOUT_S (default 5 s, was 12 s) before the
+    # PL-3/BN-9: a request thread waits at most KAFKA_DELIVERY_TIMEOUT_S (default 5 s) before the
     # client gets 503 and resends the same event_id; a late delivery is then removed by the Silver dedup.
     timeout = settings.get().kafka_delivery_timeout_s if timeout is None else timeout
     done = threading.Event()

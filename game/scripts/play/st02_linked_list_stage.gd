@@ -30,8 +30,8 @@ var removed: Array = []
 var cable = null            # 들고 있는 연결선의 출발 ("A", "B", "C", "HEAD") 또는 null
 var read_i := 0             # 읽기 레벨: 지금까지 읽은 노드 수
 var L: Dictionary
-var head_label: Label
 var cable_line: Line2D
+var cable_edge: Line2D
 var stickers: Node2D
 
 func _init() -> void:
@@ -61,10 +61,20 @@ func _init() -> void:
 	]
 
 func build_stage() -> void:
-	head_label = text_at("A", mark("AnchorHead") + Vector2(-12, 2), 34, StageHUD.INK, 0)
+	# HEAD 팻말과 null(리스트의 끝) 안내판 글자는 배경 그림에 들어 있다. HEAD 는 주황, next 는 은색, 끝(null)은 회색 파이프.
+	# 들고 다니는 연결선도 노란 선 대신 파이프로 그린다 (어두운 테두리 + 파이프 이미지)
+	cable_edge = Line2D.new()
+	cable_edge.width = 22.0
+	cable_edge.default_color = Color(0.08, 0.07, 0.11, 0.9)
+	cable_edge.begin_cap_mode = Line2D.LINE_CAP_ROUND
+	cable_edge.end_cap_mode = Line2D.LINE_CAP_ROUND
+	cable_edge.z_index = 2
+	field.add_child(cable_edge)
+	field.move_child(cable_edge, world.get_index())
 	cable_line = Line2D.new()
-	cable_line.width = 7.0
-	cable_line.default_color = StageHUD.GOLD
+	cable_line.width = 18.0
+	cable_line.texture_mode = Line2D.LINE_TEXTURE_TILE
+	cable_line.texture_repeat = CanvasItem.TEXTURE_REPEAT_ENABLED
 	cable_line.z_index = 2
 	field.add_child(cable_line)
 	field.move_child(cable_line, world.get_index())
@@ -114,16 +124,20 @@ func _anchor(k: String) -> Vector2:
 func rebuild() -> void:
 	clear_children(links)
 	clear_children(stickers)
-	head_label.text = head
-	link(_anchor("Head") + Vector2(40, 10), _anchor(head) + Vector2(-20, -26), C_HEAD, 24.0)
+	# HEAD 팻말에서 첫 노드 이름표로 주황 파이프를 꽂는다.
+	# A, C 는 팻말 위에서 크게 휘어 이름표 위로 내려 꽂고, 아래쪽 B 는 팻말 기둥 아래에서 A 를 피해 비스듬히 잇는다.
+	if head == "B":
+		pipe(_anchor("Head") + Vector2(0, 48), _anchor(head) + Vector2(-58, -30), "head", 0.0)
+	else:
+		pipe(_anchor("Head") + Vector2(-10, -45), _anchor(head) + Vector2(16, -50), "head", -90.0)
 	for k in KEYS:
 		if k in lost or k in removed:
 			continue
 		if nxt[k] == null:
 			if k in chain():
-				link(_anchor(k) + Vector2(30, 10), _anchor("End") + Vector2(-20, 20), Color(1, 1, 1, 0.75), 20.0)
+				pipe(_anchor(k) + Vector2(30, 10), _anchor("End") + Vector2(-20, 20), "null", 20.0, 34.0, 6.0)
 		else:
-			link(_anchor(k) + Vector2(0, 10), _anchor(nxt[k]) + Vector2(0, 14), C_LINK, 34.0)
+			pipe(_anchor(k) + Vector2(0, 10), _anchor(nxt[k]) + Vector2(0, 14), "next", 34.0, 52.0, 52.0)
 		if k in held:
 			text_at("로봇 임시 참조", _anchor(k) + Vector2(0, -44), 19, Color("e6c8ff"), 5, stickers)
 	for i in read_i:
@@ -136,9 +150,16 @@ func rebuild() -> void:
 func _process(_d: float) -> void:
 	if cable == null:
 		cable_line.clear_points()
+		cable_edge.clear_points()
 		return
 	var from: Vector2 = _anchor(cable if cable != "HEAD" else "Head")
-	cable_line.points = PackedVector2Array([from, world.to_local(player.carry_point.global_position)])
+	var pts := PackedVector2Array([from, world.to_local(player.carry_point.global_position)])
+	var tex: Texture2D = load(PIPE_DIR + ("pipe_head.png" if cable == "HEAD" else "pipe_next.png"))
+	if cable_line.texture != tex:
+		cable_line.texture = tex
+	cable_line.default_color = Color.WHITE if tex else (C_HEAD if cable == "HEAD" else C_LINK)
+	cable_line.points = pts
+	cable_edge.points = pts
 
 func info_rows() -> Array:
 	var ch := chain()

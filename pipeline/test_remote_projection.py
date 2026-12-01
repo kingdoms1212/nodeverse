@@ -31,6 +31,49 @@ def test_projection_and_replay(dbs):
  assert run["active_ms"] is None and run["paused_ms"] is None
  assert isinstance(target.gameplay_events.find_one()["occurred_at"],datetime)
 
+
+@pytest.mark.parametrize('collection', ['game_sessions','problem_runs','solution_attempts','gameplay_events','game_problems'])
+def test_remote_only_restore_never_reports_replay_success(dbs, collection):
+ local,target=dbs;events=rows()
+ for event in events:Projector(local,target,None,{}).project(event)
+ target[collection].delete_many({})
+ # The local cursor/receipts survive a remote-only restore; they cannot certify remote storage.
+ with pytest.raises(Conflict,match='remote_projection_recovery_required'):
+  Projector(local,target,None,{}).project(events[2])
+
+
+def test_remote_only_restore_blocks_new_children(dbs):
+ local,target=dbs;events=rows()
+ Projector(local,target,None,{}).project(events[0])
+ target.problem_runs.delete_many({})
+ with pytest.raises(Conflict,match='remote_projection_recovery_required'):
+  Projector(local,target,None,{}).project(events[1])
+ assert target.solution_attempts.count_documents({})==0
+ assert target.gameplay_events.count_documents({})==1
+
+
+def test_remote_quarantine_receipt_requires_remote_document(dbs):
+ local,target=dbs;event=dict(rows()[0],event_type='operation_succeeded')
+ projector=Projector(local,target,None,{})
+ assert projector.project(event)['scope']=='learning_quarantine'
+ target.pipeline_quarantined_events.delete_many({})
+ with pytest.raises(Conflict,match='remote_projection_recovery_required'):
+  projector.project(event)
+
+
+def test_worker_blocks_restored_remote_instead_of_marking_stored(dbs):
+ import remote.worker as worker
+ local,target=dbs;events=rows()
+ for event in events:Projector(local,target,None,{}).project(event)
+ target.gameplay_events.delete_many({})
+ event=events[2]
+ local.remote_event_outbox.insert_one({'_id':event['event_id'],'event':event,'state':'processing',
+                                     'attempts':1,'queued_at':datetime.now(timezone.utc)})
+ worker.process_job(local.remote_event_outbox.find_one({'_id':event['event_id']}),local,target,_Pool(),{},True)
+ job=local.remote_event_outbox.find_one({'_id':event['event_id']})
+ assert job['state']=='blocked' and job['reason']=='remote_projection_recovery_required'
+ assert 'stored_at' not in job
+
 def test_out_of_order(dbs):
  l,t=dbs;p=Projector(l,t,None,{});e=rows()
  with pytest.raises(Waiting,match="sequence_gap"):p.project(e[1])
@@ -158,6 +201,20 @@ def test_claim_batch_marks_processing_and_counts_attempts(dbs):
  assert {j['_id'] for j in claim_batch(l,10)}=={'3','4'}
  assert claim_batch(l,10)==[]
 
+
+def test_claim_batch_does_not_claim_a_record_postponed_after_candidate_read(dbs, monkeypatch):
+ from remote.worker import claim_batch
+ l,_=dbs;n=datetime.now(timezone.utc);c=l.remote_event_outbox
+ c.insert_one({'_id':'postponed','state':'pending','next_attempt_at':n-timedelta(seconds=1),'queued_at':n,'attempts':0})
+ original=c.update_many
+ def postpone_before_claim(query, update):
+  c.update_one({'_id':'postponed'},{'$set':{'next_attempt_at':n+timedelta(hours=1)}})
+  return original(query,update)
+ monkeypatch.setattr(c,'update_many',postpone_before_claim)
+ assert claim_batch(l,10)==[]
+ row=c.find_one({'_id':'postponed'})
+ assert row['state']=='pending' and row['attempts']==0
+
 def test_group_by_session_keeps_sequence_order():
  from remote.worker import group_by_session
  n=datetime.now(timezone.utc)
@@ -184,6 +241,35 @@ def test_group_requeues_rest_of_session_when_one_waits(dbs, monkeypatch):
  assert calls==['e1','e2']
  e3=l.remote_event_outbox.find_one({'_id':'e3'})
  assert e3['state']=='pending' and e3['attempts']==0
+
+
+def test_group_checks_successor_after_sequence_gap_parks(dbs, monkeypatch):
+ import remote.worker as w
+ l,_=dbs;now=datetime.now(timezone.utc)
+ l.remote_event_outbox.insert_many([{'_id':str(i),'state':'processing','attempts':1} for i in (1,2)])
+ calls=[]
+ def fake(job,local,*a,**k):
+  calls.append(job['_id'])
+  local.remote_event_outbox.update_one({'_id':job['_id']},{'$set':{'state':'parked','reason':'sequence_gap:expected_1'}})
+  return w.PARKED_SENTINEL
+ monkeypatch.setattr(w,'process_job',fake)
+ w.process_group([{'_id':'1'},{'_id':'2'}],l)
+ assert calls==['1','2']
+ assert l.remote_event_outbox.count_documents({'state':'parked'})==2
+
+
+def test_group_defers_successor_after_non_gap_parking(dbs, monkeypatch):
+ import remote.worker as w
+ l,_=dbs
+ l.remote_event_outbox.insert_many([{'_id':str(i),'state':'processing','attempts':1} for i in (1,2)])
+ calls=[]
+ def fake(job,local,*a,**k):
+  calls.append(job['_id'])
+  local.remote_event_outbox.update_one({'_id':job['_id']},{'$set':{'state':'parked','reason':'retry_limit'}})
+  return w.PARKED_SENTINEL
+ monkeypatch.setattr(w,'process_job',fake)
+ w.process_group([{'_id':'1'},{'_id':'2'}],l)
+ assert calls==['1'] and l.remote_event_outbox.find_one({'_id':'2'})['state']=='pending'
 
 
 # ---------------------------------------------------------------- PL-9 parked rows
@@ -237,6 +323,26 @@ def test_parked_gap_successor_revives_when_predecessor_is_stored(dbs):
  Projector(l,t,None,{}).project(es[0])
  row=l.remote_event_outbox.find_one({'sequence':2})
  assert row['state']=='pending' and 'parked_at' not in row
+
+
+def test_manually_parked_gap_stays_parked_when_predecessor_arrives(dbs):
+ l,t=dbs;es=rows()
+ l.remote_event_outbox.insert_one({'_id':es[1]['event_id'],'source_session_id':es[1]['session_id'],'sequence':2,
+   'state':'parked','reason':'sequence_gap:expected_1','manual_parked':True})
+ Projector(l,t,None,{}).project(es[0])
+ assert l.remote_event_outbox.find_one({'sequence':2})['state']=='parked'
+
+
+def test_manual_park_is_not_automatically_revived(dbs):
+ from remote.requeue import park,requeue
+ l,_=dbs
+ l.remote_event_outbox.insert_many([{'_id':'manual','state':'waiting_context','reason':'member_mapping_required','event':{'player_id':'fixture'}},
+                                   {'_id':'automatic','state':'parked','reason':'member_mapping_required'}])
+ assert park(l,None,'fixture')==1
+ assert requeue(l,'member_mapping_required',None,automatic=True)==1
+ assert l.remote_event_outbox.find_one({'_id':'manual'})['state']=='parked'
+ assert requeue(l,'member_mapping_required','fixture')==1
+ assert 'manual_parked' not in l.remote_event_outbox.find_one({'_id':'manual'})
 
 def test_requeue_and_park_tool(dbs):
  from remote.requeue import park, requeue, status

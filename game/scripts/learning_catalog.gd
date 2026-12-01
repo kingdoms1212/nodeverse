@@ -3,7 +3,13 @@ extends RefCounted
 ## 기획 ID(DS-01 ...)는 PDF 명세의 식별자다.
 
 static var selected_category := "DS"
-const CATEGORIES := {"DS": "자료구조", "ALGO": "알고리즘", "SQL": "SQL", "DATA": "데이터 탐색"}
+const CATEGORIES := {"DS": "자료구조", "ALGO": "알고리즘", "SQL": "SQL", "DATA": "데이터 탐색", "CHALLENGE": "종합 도전"}
+
+const CHALLENGE_GAMES := [
+	["ST10", "판테온 로봇 코드 자동화", "코드 실행 · 스테이지 자동화", "CHALLENGE", "CHALLENGE01_CodeBot", "빈칸·보기 코드로 왼쪽 로봇을 움직여 8대 미션 해결", "ST10", "CH-01"],
+	["ST10", "판테온 종합 코딩테스트", "목표 결과 맞추기", "CHALLENGE", "CHAL01_CodingTest", "결과값이 나오도록 직접 타이핑·단어 조각으로 코드 완성", "ST10", "CH-02"],
+	["ST10", "학습 지원 센터", "보너스 · 자료구조 종합", "CHALLENGE", "ST10_Integrated", "상황에 맞는 자료구조 선택", "ST10", "보너스"]
+]
 
 # [실행 ID, 제목, 주제, 분야, 씬, 설명, 배경 폴더, 기획 ID]
 const GAMES := [
@@ -33,5 +39,21 @@ const GAMES := [
 	["DATA04", "차트 관측소", "시각화 해석", "DATA", "DATA04_Chart", "막대·선·산점도와 결론", "DATA04", "DA-04"],
 ]
 
+## 화면에 보여 줄 분류 태그(DS-01, AL-02, SQ-01, DA-01, CH-01, 보너스 ...).
+## 메뉴 카드와 게임 안 제목에 같은 태그가 나오도록 둘 다 이 함수를 쓴다. 저장·통계용 실행 ID(ST01 ...)는 그대로 둔다.
+## scene_path 를 주면 씬 이름으로 찾는다 (실행 ID 가 같은 ST10 계열 세 게임을 구분하기 위해).
+static func display_tag(run_id: String, scene_path := "") -> String:
+	var scene := scene_path.get_file().get_basename()
+	if not scene.is_empty():
+		for g in GAMES + CHALLENGE_GAMES:
+			if str(g[4]) == scene:
+				return str(g[7])
+	for g in GAMES:
+		if str(g[0]) == run_id:
+			return str(g[7])
+	return run_id
+
 static func games_for(category: String) -> Array:
+	if category == "CHALLENGE":
+		return CHALLENGE_GAMES
 	return GAMES.filter(func(game): return game[3] == category)

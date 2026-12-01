@@ -38,6 +38,8 @@ var board: Node2D
 var _cv: CanvasItem
 var _st: Array = []
 var _pop_canvas: Node2D
+## 장치 바닥 표지의 위치 (장치 지점 기준)
+var plate_offset := Vector2(0, -10)
 
 # ---------- 하위 클래스가 구현 ----------
 func lab_table() -> Dictionary: return {}
@@ -183,7 +185,11 @@ func on_button(id) -> void:
 		popup = key.trim_prefix("view:")
 	elif key.begins_with("field:"):
 		input_field = key.trim_prefix("field:")
-		hud.toast("숫자 키로 입력하세요. 지우기는 Backspace", StageHUD.GOLD)
+		var label := input_field
+		for st in _st:
+			if st != null and st[0] == key and st.size() > 2:
+				label = str(st[2]).split(":")[0]
+		hud.toast("%s 칸 선택! 숫자 키로 입력하고, 틀리면 Backspace로 지워요" % label, StageHUD.GOLD, 4.0)
 	elif key.begins_with("key:"):
 		_key_input(key.trim_prefix("key:"))
 	else:
@@ -225,6 +231,13 @@ func _unhandled_input(ev: InputEvent) -> void:
 		if actions.has(ev.keycode):
 			on_button(actions[ev.keycode])
 			return
+		# 숫자 칸 앞에 서 있으면 E 없이 바로 숫자 키로 입력된다
+		var f = player.focus
+		if f != null and f.kind == "st" and f.index < _st.size() and _st[f.index] != null and str(_st[f.index][0]).begins_with("field:"):
+			var fk: String = str(_st[f.index][0]).trim_prefix("field:")
+			var dg: int = ev.keycode - KEY_0
+			if fk != input_field and ((dg >= 0 and dg <= 9) or ev.keycode in [KEY_BACKSPACE, KEY_PERIOD, KEY_MINUS]):
+				input_field = fk
 		if input_field != "":
 			var digit: int = ev.keycode - KEY_0
 			if digit >= 0 and digit <= 9:
@@ -249,7 +262,9 @@ func _draw_board_layer() -> void:
 	for i in _st.size():
 		if _st[i] != null and _st[i].size() > 2 and _st[i][2] != "" and spot("st", i) != null:
 			var focused: bool = player.focus == spot("st", i)
-			plate(spot("st", i).position + Vector2(0, -10), _st[i][2], 18, GOLD if focused else CREAM)
+			var editing: bool = input_field != "" and _st[i][0] == "field:" + input_field
+			var label: String = _st[i][2] + ("  ← 입력 중" if editing else "")
+			plate(spot("st", i).position + plate_offset, label, 18, Color("9fe0a8") if editing else (GOLD if focused else CREAM))
 
 func _draw_popup_layer() -> void:
 	if popup == "":

@@ -4,11 +4,13 @@ extends Node2D
 ## NPC 설명 → WASD 로 로봇을 걸려서 E 로 상호작용 → 오른쪽 코드 패널에 실행한 코드가 쌓인다.
 ## 씬 구조는 tools/write_stage_scenes.py 가 만들고, 하위 클래스는 규칙만 구현한다.
 
+const LearningCatalog = preload("res://scripts/learning_catalog.gd")
 const CRATE_SCENE := preload("res://scenes/play/Crate.tscn")
 const TOKEN_SCENE := preload("res://scenes/play/Token.tscn")
 const MENU := "res://scenes/Main.tscn"
 const C_LINK := Color("5fd6ff")
 const C_HEAD := Color("f2c14e")
+const PIPE_DIR := "res://textures/pipes/"
 
 static var intro_seen := {}
 
@@ -28,6 +30,8 @@ var level := 0
 var moves := 0
 var mistakes := 0
 var done := false
+var _task_started := false
+var _task_done := false      # problem_completed를 보낸 뒤면 true
 var code_lines: Array = []
 var goal_text := ""
 var items := {}             # 아이디 -> StageCrate (sync_items 로 관리)
@@ -36,6 +40,7 @@ var _undo: Array = []
 var _talked_level := -1
 var _spots := {}
 var _num_re := RegEx.new()
+var _sfx_done := false      # 이번 E 동작에서 이미 효과음(정답·실수·클리어)을 냈는지
 
 @onready var field: Node2D = $Field
 @onready var world: Node2D = $Field/World
@@ -64,6 +69,7 @@ func summary_code() -> void: pass                  # 클리어 시 코드 패널
 
 # ---------- 수명 주기 ----------
 func _ready() -> void:
+	get_tree().root.content_scale_aspect = Window.CONTENT_SCALE_ASPECT_KEEP   # 화면 비율이 16:9 가 아니어도 2D 게임 화면을 가운데에 맞춘다
 	_num_re.compile("(?<![\\w#])(\\d+)")
 	for c in world.get_children():
 		if c is Interactable:
@@ -71,7 +77,8 @@ func _ready() -> void:
 		for g in c.get_children():
 			if g is Interactable:
 				_spots[_spot_key(g.kind, g.index)] = g
-	hud.set_title(stage_id, stage_title)
+	var bob := StageHUD.make_speech_bubble(hint, hint_label)
+	hud.set_title(LearningCatalog.display_tag(stage_id, scene_file_path), stage_title)   # 메뉴 카드와 같은 분류 태그 (DS-01 등)
 	hud.set_controls("WASD 이동 · E 상호작용 · Z 되돌리기 · R 초기화 · H 도움말 · Esc 메뉴")
 	hud.next_pressed.connect(_next_level)
 	hud.retry_pressed.connect(_retry_level)
@@ -80,8 +87,8 @@ func _ready() -> void:
 	player.interacted.connect(_on_interact)
 	player.focus_changed.connect(func(_t): refresh())
 	var tw := create_tween().set_loops()
-	tw.tween_property(hint, "position:y", -10.0, 0.4).as_relative().set_trans(Tween.TRANS_SINE)
-	tw.tween_property(hint, "position:y", 10.0, 0.4).as_relative().set_trans(Tween.TRANS_SINE)
+	tw.tween_property(bob, "position:y", -10.0, 0.4).set_trans(Tween.TRANS_SINE)   # hint 가 아니라 Bob 을 흔든다
+	tw.tween_property(bob, "position:y", 0.0, 0.4).set_trans(Tween.TRANS_SINE)
 	build_stage()
 	start_level(0)
 
@@ -95,7 +102,8 @@ func mark(n: String) -> Vector2:
 	return (world.get_node(n) as Node2D).position
 
 # ---------- 레벨 ----------
-func start_level(n: int) -> void:
+## new_attempt=false: 같은 레벨을 아무 조작 없이 다시 시작할 때는 열린 attempt를 그대로 이어 쓴다.
+func start_level(n: int, new_attempt := true) -> void:
 	level = n
 	moves = 0
 	mistakes = 0
@@ -117,9 +125,12 @@ func start_level(n: int) -> void:
 	hud.toast("레벨 %d / %d : %s" % [n + 1, level_count, goal_text], StageHUD.GOLD)
 	var nm = get_node_or_null("/root/NetworkManager")
 	if nm:
-		if n == 0:
+		# 문제 실행(run)은 스테이지에 들어올 때 한 번만 연다. 1레벨에서 R을 눌러도 같은 run 안의 재시도로 남는다.
+		if not _task_started:
+			_task_started = true
 			nm.call("start_task", stage_id, {"title": stage_title, "goal": goal_text, "total_levels": level_count})
-		nm.call("start_attempt", stage_id, n + 1, {"goal": goal_text})
+		if new_attempt:
+			nm.call("start_attempt", stage_id, n + 1, {"goal": goal_text})
 	if n != _talked_level:
 		_talked_level = n
 		if n == 0 and not intro_seen.get(stage_id, false):
@@ -146,12 +157,20 @@ func _next_level() -> void:
 	else:
 		get_tree().change_scene_to_file(MENU)
 
-func _retry_level() -> void:
-	if not done and (moves > 0 or mistakes > 0):
+## 같은 레벨 다시 시작. 아무 조작도 없었다면 attempt를 새로 만들지 않는다(재시도로 세지 않음).
+## 게임을 완료한 뒤의 다시 하기는 닫힌 실행에 아무것도 보내지 않고, 레벨 1부터 새 실행(start_task)으로 시작한다.
+func _retry_level(reason := "retry") -> void:
+	if _task_done:
+		_task_done = false
+		_task_started = false
+		start_level(0)
+		return
+	var touched := moves > 0 or mistakes > 0
+	if not done and touched:
 		var nm = get_node_or_null("/root/NetworkManager")
 		if nm:
-			nm.call("complete_attempt", stage_id, false, "retry", {"level": level + 1, "moves": moves, "mistakes": mistakes})
-	start_level(level)
+			nm.call("complete_attempt", stage_id, false, reason, {"level": level + 1, "moves": moves, "mistakes": mistakes})
+	start_level(level, done or touched)
 
 func set_goal(t: String) -> void:
 	goal_text = t
@@ -160,6 +179,8 @@ func set_goal(t: String) -> void:
 # ---------- 실수·칭찬·클리어 ----------
 func wrong(msg: String) -> void:
 	mistakes += 1
+	Sfx.play("wrong")
+	_sfx_done = true
 	hud.toast("✗ " + msg, StageHUD.RED, 3.0)
 	var nm = get_node_or_null("/root/NetworkManager")
 	if nm:
@@ -172,6 +193,8 @@ func wrong(msg: String) -> void:
 
 func good(msg: String) -> void:
 	hud.toast("✓ " + msg, StageHUD.GREEN)
+	Sfx.play("correct")
+	_sfx_done = true
 	var nm = get_node_or_null("/root/NetworkManager")
 	if nm:
 		nm.call("record_operation", "good_move", true, msg, {}, {}, {"mistakes": mistakes, "moves": moves, "stage": stage_id})
@@ -186,11 +209,14 @@ func win(detail: String) -> void:
 	player.active = false
 	var last := level >= level_count - 1
 	var s := stars()
+	Sfx.play("clear")
+	_sfx_done = true
 	hud.show_clear("스테이지 클리어!" if last else "레벨 %d 클리어!" % (level + 1), s, detail, last)
 	var nm = get_node_or_null("/root/NetworkManager")
 	if nm:
 		nm.call("complete_attempt", stage_id, true, "", {"level": level + 1, "moves": moves, "mistakes": mistakes, "stars": s})
 	if last:
+		_task_done = true
 		if nm:
 			nm.call("complete_task", stage_id, {"level": level_count, "moves": moves, "mistakes": mistakes, "stars": s})
 		MiniGameBase.record_clear(stage_id, s)
@@ -311,7 +337,8 @@ func refresh() -> void:
 	hud.set_info("레벨 %d / %d" % [level + 1, level_count], info_rows())
 	var a := next_action()
 	var t: Interactable = a[0]
-	hint.visible = t != null and hint_allowed(t) and not done and not hud.dialogue_open()
+	# 로봇이 이미 그 지점 앞에 서 있으면 "E ..." 말풍선이 같은 안내를 하므로 겹치지 않게 숨긴다.
+	hint.visible = t != null and hint_allowed(t) and not done and not hud.dialogue_open() and player.focus != t
 	if t != null:
 		hint.position = t.position + t.bubble_offset
 		hint_label.text = a[1]
@@ -324,13 +351,21 @@ func _on_interact(t: Interactable) -> void:
 	if done:
 		return
 	if t.kind == "npc":
+		Sfx.play("boing")
 		talk(intro.slice(1) + [level_talk[level]])
 		return
+	var was_holding := player.carried != null or _held_id != null
+	_sfx_done = false
 	interact(t)
 	refresh()
+	if not _sfx_done:
+		# 그 밖의 올바른 동작: 집으면 올라가는 '뾰옹', 놓거나 조작하면 짧은 '뽁'
+		Sfx.play("pickup" if _held_id != null and not was_holding else "place")
 
 func _unhandled_input(ev: InputEvent) -> void:
 	if hud.dialogue_open():
+		# ESC 로 씬을 바꾸면 이 노드가 바로 트리에서 빠져 get_viewport() 가 null 이 된다. 먼저 처리 표시를 한다.
+		get_viewport().set_input_as_handled()
 		var adv := false
 		if ev is InputEventKey and ev.pressed and not ev.echo:
 			match ev.keycode:
@@ -341,7 +376,6 @@ func _unhandled_input(ev: InputEvent) -> void:
 			adv = true
 		if adv:
 			hud.dialogue_advance()
-		get_viewport().set_input_as_handled()
 		return
 	if not (ev is InputEventKey and ev.pressed and not ev.echo):
 		return
@@ -393,6 +427,32 @@ func clear_children(n: Node) -> void:
 	for c in n.get_children():
 		c.queue_free()
 
+## 바닥 발판 층: World(로봇·상자)보다 먼저 그려져 발 밑에 깔린다.
+func make_floor_layer() -> Node2D:
+	var n := Node2D.new()
+	field.add_child(n)
+	field.move_child(n, world.get_index())
+	return n
+
+## "여기 서서 E" 를 알려 주는 빛나는 타원 발판 + 이름
+func floor_pad(layer: Node2D, p: Vector2, label: String, col: Color, rx := 40.0) -> void:
+	var pts := PackedVector2Array()
+	for i in 24:
+		var a := i / 24.0 * TAU
+		pts.append(p + Vector2(cos(a) * rx, sin(a) * rx * 0.38))
+	var fill := Polygon2D.new()
+	fill.polygon = pts
+	fill.color = Color(col, 0.6)
+	layer.add_child(fill)
+	var rim := Line2D.new()
+	rim.points = pts
+	rim.closed = true
+	rim.width = 3.0
+	rim.default_color = col
+	layer.add_child(rim)
+	if label != "":
+		text_at(label, p + Vector2(0, 28), 18, Color.WHITE, 6, layer)
+
 ## 빛나는 연결선 + 화살촉 (links 층)
 func link(a: Vector2, b: Vector2, col := C_LINK, bend := 0.0) -> void:
 	var dir := (b - a).normalized()
@@ -421,3 +481,47 @@ func link(a: Vector2, b: Vector2, col := C_LINK, bend := 0.0) -> void:
 	head.color = col
 	head.polygon = PackedVector2Array([tip + back * 14, tip - back * 12 + side * 12, tip - back * 12 - side * 12])
 	links.add_child(head)
+
+## 파이프 연결선 (ST02): 파이프 이미지를 선을 따라 반복해 그리고 끝에 화살촉을 단다. kind = "next" | "head" | "null"
+## trim_a, trim_b: 노드 글자(A, 10 등)를 가리지 않게 양 끝을 그만큼 줄인다.
+func pipe(a: Vector2, b: Vector2, kind := "next", bend := 0.0, trim_a := 0.0, trim_b := 0.0) -> void:
+	var dir := (b - a).normalized()
+	a += dir * trim_a
+	b -= dir * trim_b
+	var perp := Vector2(-dir.y, dir.x)
+	var mid := (a + b) / 2 + perp * bend
+	var pts := PackedVector2Array()
+	for i in 25:
+		var t := i / 24.0
+		pts.append(a.lerp(mid, t).lerp(mid.lerp(b, t), t))
+	var tip := pts[24]
+	var back := (tip - pts[21]).normalized()
+	var body := pts.duplicate()
+	body[24] = tip - back * 14.0      # 화살촉이 덮을 만큼 줄인다
+	var edge := Line2D.new()
+	edge.points = body
+	edge.width = 26.0
+	edge.default_color = Color(0.08, 0.07, 0.11, 0.9)
+	edge.joint_mode = Line2D.LINE_JOINT_ROUND
+	edge.begin_cap_mode = Line2D.LINE_CAP_ROUND
+	links.add_child(edge)
+	var line := Line2D.new()
+	line.points = body
+	line.width = 22.0
+	line.joint_mode = Line2D.LINE_JOINT_ROUND
+	var tex: Texture2D = load(PIPE_DIR + "pipe_%s.png" % kind)
+	if tex:
+		line.texture = tex
+		line.texture_mode = Line2D.LINE_TEXTURE_TILE
+		line.texture_repeat = CanvasItem.TEXTURE_REPEAT_ENABLED
+	else:
+		line.default_color = {"next": C_LINK, "head": C_HEAD}.get(kind, Color.WHITE)
+	links.add_child(line)
+	var nz: Texture2D = load(PIPE_DIR + "nozzle_%s.png" % kind)
+	if nz:
+		var sp := Sprite2D.new()
+		sp.texture = nz
+		sp.scale = Vector2.ONE * 0.5
+		sp.rotation = back.angle()
+		sp.position = tip - back * 8.0
+		links.add_child(sp)

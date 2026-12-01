@@ -26,12 +26,28 @@ var current_content_version: String = "base"
 var _ui_layer: CanvasLayer = null
 var _modal_root: Control = null
 
+## 게임 창 제목. project.godot 의 config/name 은 저장 폴더(app_userdata/<이름>) 이름도 정하므로 바꾸지 않고, 창 제목만 여기서 정한다.
+const WINDOW_TITLE := "코딱지"
+
 func _ready() -> void:
 	process_mode = Node.PROCESS_MODE_ALWAYS
+	# 가장 먼저 뜨는 오토로드라 여기서 창 제목을 바꾼다 (헤드리스 실행은 창이 없어 건너뜀)
+	if DisplayServer.get_name() != "headless":
+		get_window().title = WINDOW_TITLE
+		Sfx.start_bgm()
 	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(PACK_DIR))
 	update_required.connect(_show_required_update_dialog)
 	update_available.connect(_show_optional_update_dialog)
 	call_deferred("_startup_flow")
+
+## 게임은 전체화면으로 시작한다 (project.godot window/size/mode). F11 또는 Alt+Enter 로 창 모드와 전환.
+func _unhandled_input(ev: InputEvent) -> void:
+	if not (ev is InputEventKey and ev.pressed and not ev.echo):
+		return
+	if ev.keycode == KEY_F11 or (ev.keycode == KEY_ENTER and ev.alt_pressed):
+		var full := DisplayServer.window_get_mode() in [DisplayServer.WINDOW_MODE_FULLSCREEN, DisplayServer.WINDOW_MODE_EXCLUSIVE_FULLSCREEN]
+		DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_WINDOWED if full else DisplayServer.WINDOW_MODE_FULLSCREEN)
+		get_viewport().set_input_as_handled()
 
 func _startup_flow() -> void:
 	_check_build_changed()
@@ -169,6 +185,7 @@ func _fetch_json(url: String, timeout_sec: float = DEFAULT_TIMEOUT_SEC):
 	if url.is_empty():
 		return null
 	var req := HTTPRequest.new()
+	req.use_threads = true
 	req.timeout = timeout_sec
 	add_child(req)
 	var err := req.request(url)
@@ -206,6 +223,7 @@ func _ensure_pack(p: Dictionary, content_ver: String = "") -> void:
 	var t0 := Time.get_ticks_msec()
 	var part_path := path + ".part"
 	var req := HTTPRequest.new()
+	req.use_threads = true
 	req.timeout = 15.0
 	add_child(req)
 	req.download_file = part_path

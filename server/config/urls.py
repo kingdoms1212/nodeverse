@@ -11,9 +11,15 @@ from telemetry.game_auth_api import (
     game_auth_reset_password,
     game_auth_save,
 )
-from telemetry import releases, live
+from telemetry import releases, live, pipeline_alerts
+
+from telemetry import exploration
 
 urlpatterns = [
+    path('api/admin/explore/players', exploration.compare_players),
+    path('api/admin/explore/timeline', exploration.timeline),
+    path('api/admin/explore/periods', exploration.periods),
+    path('api/admin/explore/new-logs', exploration.new_logs),
     path('api/game/records', game_records, name='game-records'),
     path('api/game/player-login', player_login, name='game-player-login'),
     path('api/game/auth/register', game_auth_register, name='game-auth-register'),
@@ -36,6 +42,7 @@ urlpatterns = [
     path('staff/events/', analytics.events_page, name='events'),
     path('staff/guide/', analytics.guide_page, name='guide'),
     path('staff/live/', live.live_page, name='live'),
+    path('staff/pipeline-alerts/', pipeline_alerts.alerts_page, name='pipeline-alerts'),
     path('staff/members/', live.members_page, name='members'),
     path('staff/members/<uuid:player_id>/', live.member_detail_page, name='member-detail'),
     path('staff/download/', releases.download_admin_page, name='download-tab'),
@@ -66,4 +73,11 @@ urlpatterns = [
     path('api/admin/live/minigames', live.minigames_api),
     path('api/admin/live/alerts', live.alerts_api),
     path('api/admin/live/updates', live.updates_api),
+    path('api/admin/pipeline-alerts', pipeline_alerts.status_api),
+    path('api/admin/pipeline-alerts/attention', pipeline_alerts.attention_api),
 ]
+
+handler400 = 'config.errors.bad_request'
+handler403 = 'config.errors.permission_denied'
+handler404 = 'config.errors.page_not_found'
+handler500 = 'config.errors.server_error'

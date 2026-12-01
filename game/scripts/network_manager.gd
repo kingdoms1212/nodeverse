@@ -24,6 +24,8 @@ enum NetStatus {
 }
 
 const CONFIG_PATH: String = "user://network_config.json"
+const EXTERNAL_CONFIG_NAME: String = "config.ini"
+const LEGACY_CONFIG_NAME: String = "network.ini"
 const INSTALL_ID_PATH: String = "user://install_id.txt"
 const PENDING_DIR: String = "user://telemetry/pending/"
 const REJECTED_DIR: String = "user://telemetry/rejected/"
@@ -85,6 +87,7 @@ var api_port: int = DEFAULT_API_PORT
 var auth_token: String = DEFAULT_AUTH_TOKEN
 var auto_send_enabled: bool = true
 var request_timeout: float = DEFAULT_TIMEOUT
+var debug_enabled: bool = OS.has_feature("editor")
 
 # G5 Required-Update Mode: when true, learning events are written to disk queue only, while update events still transmit
 var learning_events_paused: bool = false
@@ -125,29 +128,117 @@ var _logs: Array = []
 var _debug_panel_scene: PackedScene = null
 var _debug_panel_instance: CanvasLayer = null
 
+# 디스크 큐 기록(쓰기·삭제·rejected 이동)은 게임(메인) 스레드가 아닌 전용 I/O 스레드에서 처리한다.
+# HTTP 전송도 HTTPRequest.use_threads 로 별도 스레드에서 돈다. 게임 화면이 파일·네트워크 대기로 멈추지 않게 하기 위함.
+var _io_thread: Thread = null
+var _io_mutex := Mutex.new()
+var _io_sem := Semaphore.new()
+var _io_jobs: Array[Callable] = []
+var _io_quit := false
+var _shutting_down := false
+
 func _ready() -> void:
 	process_mode = Node.PROCESS_MODE_ALWAYS
 	_ensure_queue_dirs()
 	load_config()
 	_init_session()
 
-	_http_request = HTTPRequest.new()
-	_http_request.name = "TelemetryHTTP"
-	_http_request.timeout = request_timeout
+	_http_request = _new_http("TelemetryHTTP")
 	_http_request.request_completed.connect(_on_http_request_completed)
 	add_child(_http_request)
+	if DisplayServer.get_name() != "headless":
+		_io_thread = Thread.new()
+		_io_thread.start(_io_loop)
 
-	_init_debug_overlay()
+	if debug_enabled:
+		_init_debug_overlay()
 	if auto_send_enabled and DisplayServer.get_name() != "headless":
 		_load_pending_from_disk()
-	log_message("네트워크 매니저 초기화 완료 (v2 대상: %s:%d%s)" % [target_host, target_port, endpoint_path], "info")
+	log_message("네트워크 매니저 초기화 완료 (파이프라인: %s, 서버: %s, 디버그: %s)" % [get_full_url(), get_api_base_url(), str(debug_enabled)], "info")
 
 # ==========================================
 # G3: NORMAL EXIT MARKER
 # ==========================================
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_WM_CLOSE_REQUEST:
+		_save_world_on_close()
+		_save_world_left_outside_tree()
+		_flush_cloud_save()
 		write_exit_marker()
+		_shutdown_io()
+	elif what == NOTIFICATION_PREDELETE:
+		_shutdown_io()
+
+## 월드가 씬 트리 안에 있을 때도 종료 직전에 먼저 저장시킨다. NetworkManager(오토로드)가 월드보다 먼저 종료 알림을 받으므로,
+## 여기서 저장해 두어야 아래 _flush_cloud_save() 가 마지막 진행 상황을 서버로 보낼 수 있다.
+func _save_world_on_close() -> void:
+	for n in get_tree().root.get_children():
+		if n != self and n.has_method("save_for_quit"):
+			n.call("save_for_quit")
+
+## 미니게임(2D) 중에는 3D 월드가 씬 트리 밖에 보관되어 있어 종료 알림을 받지 못한다.
+## 그대로 두면 진행 상황이 저장되지 않고, 종료 때 수천 개의 리소스 누수 오류가 로그에 기록되며 창이 멈춘다.
+## 종료 요청 시 월드를 대신 저장하고 해제한다.
+func _save_world_left_outside_tree() -> void:
+	var world_script: Script = load("res://scripts/nodeverse_world.gd")
+	if world_script == null:
+		return
+	var w = world_script.get("cached_world")
+	if w is Node and is_instance_valid(w) and not w.is_inside_tree():
+		if w.has_method("_save_current_state"):
+			w.call("_save_current_state")
+		world_script.set("cached_world", null)
+		w.free()
+
+## 종료 시: 진행 중인 HTTP 요청을 끊고(이벤트는 pending/ 에 남아 다음 실행 때 재전송), 남은 디스크 기록을 마친 뒤 I/O 스레드를 닫는다.
+func _shutdown_io() -> void:
+	if _shutting_down:
+		return
+	_shutting_down = true
+	if _http_request != null and is_instance_valid(_http_request):
+		_http_request.cancel_request()
+	if _io_thread != null:
+		_io_mutex.lock()
+		_io_quit = true
+		_io_mutex.unlock()
+		_io_sem.post()
+		if _io_thread.is_started():
+			_io_thread.wait_to_finish()
+		_io_thread = null
+
+func _new_http(node_name: String = "") -> HTTPRequest:
+	var req := HTTPRequest.new()
+	if not node_name.is_empty():
+		req.name = node_name
+	req.timeout = request_timeout
+	req.use_threads = true
+	return req
+
+## 디스크 작업을 I/O 스레드에 넘긴다. 스레드가 없으면(헤드리스 테스트) 바로 실행한다. 작업은 넣은 순서대로 처리된다.
+func _io_post(job: Callable) -> void:
+	if _io_thread == null or _shutting_down:
+		job.call()
+		return
+	_io_mutex.lock()
+	_io_jobs.append(job)
+	_io_mutex.unlock()
+	_io_sem.post()
+
+func _io_loop() -> void:
+	while true:
+		_io_sem.wait()
+		_io_mutex.lock()
+		var job: Callable = Callable()
+		if not _io_jobs.is_empty():
+			job = _io_jobs.pop_front()
+		var quit := _io_quit and _io_jobs.is_empty() and not job.is_valid()
+		_io_mutex.unlock()
+		if job.is_valid():
+			job.call()
+			if _io_quit:
+				_io_sem.post()  # 종료 중이면 남은 작업을 계속 비운다
+		if quit:
+			break
 
 static func write_exit_marker() -> void:
 	var path := OS.get_environment("NODEVERSE_EXIT_MARKER").strip_edges()
@@ -259,8 +350,7 @@ func sync_player_login(member_id: String, display_name: String) -> void:
 		return
 	if not auto_send_enabled or DisplayServer.get_name() == "headless":
 		return
-	var req := HTTPRequest.new()
-	req.timeout = request_timeout
+	var req := _new_http()
 	add_child(req)
 	var url := get_api_base_url() + "/api/game/player-login"
 	var headers := PackedStringArray([
@@ -292,8 +382,7 @@ func sync_player_login(member_id: String, display_name: String) -> void:
 func game_auth_request(action: String, payload: Dictionary) -> Dictionary:
 	if DisplayServer.get_name() == "headless":
 		return {"online": false, "code": 0, "data": {}}
-	var req := HTTPRequest.new()
-	req.timeout = request_timeout
+	var req := _new_http()
 	add_child(req)
 	var url := get_api_base_url() + "/api/game/auth/" + action
 	var headers := PackedStringArray(["Content-Type: application/json; charset=utf-8"])
@@ -316,23 +405,89 @@ func game_auth_request(action: String, payload: Dictionary) -> Dictionary:
 		return {"online": false, "code": code, "data": {}}
 	return {"online": true, "code": code, "data": parsed}
 
-## Fire-and-forget Cloud Save sync: POST /api/game/auth/save (Django Server)
+## Cloud Save sync: POST /api/game/auth/save (Django Server)
+## 보통은 기다리지 않고 보내지만, 서버가 200 으로 받았다고 답하기 전까지는 _cloud_pending 에 남겨 둔다.
+## 게임을 끄면 진행 중인 HTTP 요청이 끊기므로, 종료 때 _flush_cloud_save() 가 남은 저장을 직접 보낸다.
+## (예전에는 종료 직전 저장이 서버에 닿지 않아, 다음 로그인 때 서버의 옛 기록이 별 기록을 덮어썼다)
+var _cloud_pending: Dictionary = {}   # {"body": 보낼 JSON} - 아직 서버 확인을 못 받은 마지막 저장
+var _cloud_busy := false               # 저장 요청은 한 번에 하나만 보낸다 (늦게 도착한 옛 저장이 새 저장을 덮지 않게)
+
 func sync_cloud_save(username: String, save_data: Dictionary) -> void:
 	var u := username.strip_edges()
 	if u.is_empty() or u == "Guest" or DisplayServer.get_name() == "headless":
 		return
-	var req := HTTPRequest.new()
-	req.timeout = request_timeout
+	_cloud_pending = {"body": JSON.stringify({"username": u, "save_data": save_data})}
+	if not _cloud_busy:
+		_send_cloud_pending()
+
+func _send_cloud_pending() -> void:
+	if _cloud_pending.is_empty():
+		return
+	var payload: String = _cloud_pending.body
+	var req := _new_http()
 	add_child(req)
 	var url := get_api_base_url() + "/api/game/auth/save"
 	var headers := PackedStringArray(["Content-Type: application/json; charset=utf-8"])
-	var payload := JSON.stringify({"username": u, "save_data": save_data})
-	req.request_completed.connect(func(_res: int, _code: int, _hdrs: PackedStringArray, _body: PackedByteArray):
+	_cloud_busy = true
+	req.request_completed.connect(func(res: int, code: int, _hdrs: PackedStringArray, _body: PackedByteArray):
 		req.queue_free()
+		_cloud_busy = false
+		var same := str(_cloud_pending.get("body", "")) == payload
+		if res == HTTPRequest.RESULT_SUCCESS and code == 200 and same:
+			_cloud_pending = {}
+		elif not same and not _shutting_down:
+			_send_cloud_pending()   # 보내는 사이 더 새로운 저장이 생겼으면 이어서 보낸다
 	)
 	var err := req.request(url, headers, HTTPClient.METHOD_POST, payload)
 	if err != OK:
+		_cloud_busy = false
 		req.queue_free()
+
+## 종료 직전: 서버가 아직 받지 못한 마지막 클라우드 저장을 직접 보낸다. 서버가 안 되면 최대 limit_sec 만 기다리고 포기한다.
+func _flush_cloud_save(limit_sec := 2.0) -> void:
+	if _cloud_pending.is_empty() or DisplayServer.get_name() == "headless":
+		return
+	var body: String = _cloud_pending.body
+	var base := get_api_base_url()
+	var tls := base.begins_with("https://")
+	var rest := base.trim_prefix("https://").trim_prefix("http://")
+	var path_prefix := ""
+	if "/" in rest:
+		path_prefix = "/" + rest.get_slice("/", 1).rstrip("/")
+		rest = rest.get_slice("/", 0)
+	var host := rest
+	var port := 443 if tls else 80
+	if ":" in rest:
+		host = rest.get_slice(":", 0)
+		port = int(rest.get_slice(":", 1))
+	var deadline := Time.get_ticks_msec() + int(limit_sec * 1000.0)
+	var c := HTTPClient.new()
+	if c.connect_to_host(host, port, TLSOptions.client() if tls else null) != OK:
+		return
+	while c.get_status() == HTTPClient.STATUS_RESOLVING or c.get_status() == HTTPClient.STATUS_CONNECTING:
+		if Time.get_ticks_msec() > deadline:
+			c.close()
+			log_message("종료 전 클라우드 저장: 서버 연결 시간 초과", "warning")
+			return
+		c.poll()
+		OS.delay_msec(5)
+	if c.get_status() != HTTPClient.STATUS_CONNECTED:
+		c.close()
+		return
+	var headers := PackedStringArray(["Content-Type: application/json; charset=utf-8"])
+	if c.request(HTTPClient.METHOD_POST, path_prefix + "/api/game/auth/save", headers, body) != OK:
+		c.close()
+		return
+	while c.get_status() == HTTPClient.STATUS_REQUESTING:
+		if Time.get_ticks_msec() > deadline:
+			c.close()
+			log_message("종료 전 클라우드 저장: 응답 시간 초과", "warning")
+			return
+		c.poll()
+		OS.delay_msec(5)
+	if c.has_response() and c.get_response_code() == 200:
+		_cloud_pending = {}
+	c.close()
 
 func set_content_version(ver: String) -> void:
 	content_version = ver.strip_edges() if not ver.strip_edges().is_empty() else "base"
@@ -393,6 +548,10 @@ func toggle_debug_panel() -> void:
 # CONFIGURATION
 # ==========================================
 func load_config() -> void:
+	_load_saved_config()
+	_load_external_config()
+
+func _load_saved_config() -> void:
 	if not FileAccess.file_exists(CONFIG_PATH):
 		return
 	var f := FileAccess.open(CONFIG_PATH, FileAccess.READ)
@@ -419,6 +578,47 @@ func load_config() -> void:
 			auth_token = DEFAULT_AUTH_TOKEN
 		auto_send_enabled = bool(d.get("auto_send", true))
 		request_timeout = float(d.get("timeout", DEFAULT_TIMEOUT))
+
+func _load_external_config() -> void:
+	var directory := "res://"
+	if OS.has_feature("template"):
+		directory = OS.get_executable_path().get_base_dir()
+	var path := directory.path_join(EXTERNAL_CONFIG_NAME)
+	if not FileAccess.file_exists(path):
+		path = directory.path_join(LEGACY_CONFIG_NAME)
+	if not FileAccess.file_exists(path):
+		return
+	var config := ConfigFile.new()
+	var load_error := config.load(path)
+	if load_error != OK:
+		push_warning("%s 설정을 읽을 수 없습니다: %s" % [path.get_file(), error_string(load_error)])
+		return
+	var debug_setting: Variant = config.get_value("debug", "debug_enabled",
+		config.get_value("debug", "enabled", debug_enabled))
+	if debug_setting is bool:
+		debug_enabled = debug_setting
+	target_host = _ini_string(config, "pipeline", "host", target_host)
+	target_port = _ini_port(config, "pipeline", target_port)
+	api_host = _ini_string(config, "server", "host", api_host)
+	api_port = _ini_port(config, "server", api_port)
+	var endpoint := _ini_string(config, "pipeline", "endpoint", endpoint_path)
+	if not endpoint.begins_with("/"):
+		endpoint = "/" + endpoint
+	endpoint_path = DEFAULT_ENDPOINT if endpoint == "/v1/events" else endpoint
+
+func _ini_string(config: ConfigFile, section: String, key: String, fallback: String) -> String:
+	var value: Variant = config.get_value(section, key, fallback)
+	if value is String and not value.strip_edges().is_empty():
+		return value.strip_edges()
+	return fallback
+
+func _ini_port(config: ConfigFile, section: String, fallback: int) -> int:
+	var value := str(config.get_value(section, "port", fallback)).strip_edges()
+	if value.is_valid_int():
+		var port := int(value)
+		if port >= 1 and port <= 65535:
+			return port
+	return fallback
 
 func save_config() -> bool:
 	var f := FileAccess.open(CONFIG_PATH, FileAccess.WRITE)
@@ -460,7 +660,7 @@ func get_base_url() -> String:
 			or h.begins_with("172.")
 		)
 		h = ("http://" if is_local else "https://") + h
-	if h.begins_with("https://") and (target_port == 443 or target_port == 80):
+	if h.begins_with("https://") and target_port == 443:
 		return h
 	return "%s:%d" % [h, target_port]
 
@@ -477,7 +677,7 @@ func get_api_base_url() -> String:
 			or h.begins_with("172.")
 		)
 		h = ("http://" if is_local else "https://") + h
-	if h.begins_with("https://") and (api_port == 443 or api_port == 80):
+	if h.begins_with("https://") and api_port == 443:
 		return h
 	return "%s:%d" % [h, api_port]
 
@@ -661,6 +861,9 @@ func _atomic_write(path: String, text: String) -> bool:
 	return true
 
 func _note_disk_failure(path: String, reason: String) -> void:
+	if OS.get_thread_caller_id() != OS.get_main_thread_id():
+		call_deferred("_note_disk_failure", path, reason)
+		return
 	disk_write_failures += 1
 	last_disk_error = "%s (%s)" % [reason, path.get_file()]
 	log_message("디스크 큐 기록 실패: %s — 이벤트는 메모리 큐에 남아 전송을 계속 시도합니다" % last_disk_error, "error")
@@ -794,7 +997,7 @@ func _load_pending_from_disk() -> void:
 func _dispatch_event(event_dict: Dictionary) -> void:
 	if not auto_send_enabled or event_dict.is_empty():
 		return
-	_save_event_to_disk(event_dict)
+	_io_post(_save_event_to_disk.bind(event_dict.duplicate(true)))
 	var ev_type := str(event_dict.get("event_type", ""))
 	if learning_events_paused and not is_update_event(ev_type):
 		# G5 Required Update: keep learning events on disk queue only until updated
@@ -803,7 +1006,7 @@ func _dispatch_event(event_dict: Dictionary) -> void:
 	_pending_queue.append(event_dict)
 	while _pending_queue.size() > MAX_QUEUE_SIZE:
 		var dropped: Dictionary = _pending_queue.pop_front()
-		_move_pending_to_rejected(str(dropped.get("event_id", "")), dropped)
+		_io_post(_move_pending_to_rejected.bind(str(dropped.get("event_id", "")), dropped))
 	_try_flush_queue()
 
 func _pick_next_sendable_index() -> int:
@@ -826,7 +1029,7 @@ func _try_flush_queue() -> void:
 	# The collector refuses events older than 6 days (too_old): expire them locally instead of sending.
 	if _is_expired(current_event):
 		_pending_queue.remove_at(next_idx)
-		_move_pending_to_rejected(str(current_event.get("event_id", "")), current_event)
+		_io_post(_move_pending_to_rejected.bind(str(current_event.get("event_id", "")), current_event))
 		log_message("6일 지난 이벤트 만료 처리: %s" % str(current_event.get("event_type", "")), "warn")
 		if get_tree():
 			get_tree().create_timer(0.05).timeout.connect(_try_flush_queue)
@@ -850,9 +1053,7 @@ func _try_flush_queue() -> void:
 	_set_status(NetStatus.SENDING, "전송 중: %s" % _active_request_type)
 
 	if _http_request == null:
-		_http_request = HTTPRequest.new()
-		_http_request.name = "TelemetryHTTP"
-		_http_request.timeout = request_timeout
+		_http_request = _new_http("TelemetryHTTP")
 		_http_request.request_completed.connect(_on_http_request_completed)
 		add_child(_http_request)
 	var url := get_full_url()
@@ -873,9 +1074,9 @@ func _on_http_request_completed(result: int, response_code: int, _headers: Packe
 		_set_status(NetStatus.CONNECTED, "전송 성공 (%d OK, %dms)" % [response_code, last_latency_ms])
 		if not _pending_queue.is_empty():
 			var sent_item: Dictionary = _pending_queue.pop_front()
-			_delete_pending_file(str(sent_item.get("event_id", _active_event_id)))
+			_io_post(_delete_pending_file.bind(str(sent_item.get("event_id", _active_event_id))))
 		else:
-			_delete_pending_file(_active_event_id)
+			_io_post(_delete_pending_file.bind(_active_event_id))
 		log_message("[%s] 전송 성공 (%d OK, %dms)" % [_active_request_type, response_code, last_latency_ms], "success")
 		event_transmitted.emit(_active_request_type, true, response_code, body_str.substr(0, 80))
 
@@ -919,9 +1120,9 @@ func _handle_network_failure(reason: String, code: int, _body_str: String = "") 
 	elif code >= 400 and code < 500 and code != 408 and code != 429:
 		if not _pending_queue.is_empty():
 			var rejected_item: Dictionary = _pending_queue.pop_front()
-			_move_pending_to_rejected(str(rejected_item.get("event_id", _active_event_id)), rejected_item)
+			_io_post(_move_pending_to_rejected.bind(str(rejected_item.get("event_id", _active_event_id)), rejected_item))
 		else:
-			_move_pending_to_rejected(_active_event_id)
+			_io_post(_move_pending_to_rejected.bind(_active_event_id))
 		log_message("[%s] 전송 거부(%d) -> rejected 이동: %s" % [_active_request_type, code, reason], "error")
 		event_transmitted.emit(_active_request_type, false, code, reason)
 		if not _pending_queue.is_empty() and get_tree():

@@ -28,10 +28,10 @@ static var saved_cam_yaw: float = 45.0
 # 7 ISLANDS CONFIGURATION (WorldTerrain - Organic Beveled Lego Style)
 # ============================================================================
 const ISLANDS := {
-	"MAIN": {"center": Vector2(0.0, 5.3), "rx": 7.4, "rz": 6.3, "rects": [Rect2(-2.5, -2.6, 5.0, 4.0)], "seed": 3},
-	"DS": {"center": Vector2(-15.5, -1.0), "rx": 7.0, "rz": 6.5, "rects": [], "seed": 7},
+	"MAIN": {"center": Vector2(0.0, 5.3), "rx": 7.4, "rz": 6.3, "rects": [Rect2(-2.5, -2.6, 5.0, 4.0), Rect2(-5.0, -1.0, 10.0, 2.0)], "seed": 3},
+	"DS": {"center": Vector2(-15.5, -1.0), "rx": 7.0, "rz": 6.5, "rects": [Rect2(-9.0, -1.0, 1.0, 2.0)], "seed": 7},
 	"ALGO": {"center": Vector2(0.0, -14.0), "rx": 9.5, "rz": 5.6, "rects": [], "seed": 11},
-	"SQL": {"center": Vector2(15.5, -1.0), "rx": 7.0, "rz": 6.5, "rects": [], "seed": 13},
+	"SQL": {"center": Vector2(15.5, -1.0), "rx": 7.0, "rz": 6.5, "rects": [Rect2(8.0, -1.0, 1.0, 2.0)], "seed": 13},
 	"INTRO": {"center": Vector2(-17.5, 17.5), "rx": 6.8, "rz": 5.8, "rects": [], "seed": 17},
 	"DATA": {"center": Vector2(23.0, -17.5), "rx": 7.2, "rz": 6.0, "rects": [], "seed": 19},
 	"CHALLENGE": {"center": Vector2(0.0, -32.5), "rx": 8.5, "rz": 6.5, "rects": [], "seed": 23}
@@ -52,6 +52,8 @@ var _basics_board: Node3D
 var _basics_guide: Control
 var _basics_completed := false
 const BOARD_INTERACT_DIST := 2.6
+var _challenge_shrine: Node3D
+const SHRINE_INTERACT_DIST := 4.4
 
 # NPCs (10 Characters)
 var spawned_npcs: Array[Node3D] = []
@@ -63,7 +65,7 @@ const NPC_DEFS := [
 		"name": "중앙 광장 안내원",
 		"pos": Vector3(-2.2, TOP, 4.0),
 		"rot": -45.0,
-		"dialog": "안내원: 안녕하세요! 7개의 섬으로 확장된 NODEVERSE에 오신 것을 환영합니다.\n남서쪽은 입문 섬, 서쪽은 자료구조, 북쪽은 알고리즘, 동쪽은 SQL, 북동쪽은 데이터 탐험, 최북단은 종합 도전 섬입니다."
+		"dialog": "안내원: 안녕하세요! 7개의 섬으로 이루어진 코딱지에 오신 것을 환영합니다.\n남서쪽은 입문 섬, 서쪽은 자료구조, 북쪽은 알고리즘, 동쪽은 SQL, 북동쪽은 데이터 탐험, 최북단은 종합 도전 섬입니다."
 	},
 	{
 		"id": "NPC01_array_keeper",
@@ -426,9 +428,29 @@ func _show_loading() -> void:
 	bg.color = Color(0.07, 0.30, 0.40)
 	bg.set_anchors_preset(Control.PRESET_FULL_RECT)
 	_loading_layer.add_child(bg)
-	# 로딩 배경: 7개 섬 전체 지도 일러스트 (화면을 꽉 채우고 넘치는 부분은 잘라냄)
+	# 로딩 배경: 7개 섬 전체 지도 일러스트.
+	# 16:9 이상 넓은 화면은 원본 16:9 그림(loading_bg.png, 부트 스플래시와 같은 그림)을 쓰고,
+	# 3:2 처럼 더 좁은 화면은 위·아래에 하늘·바다 여백을 붙인 3:2 그림(loading_bg_32.png)을 쓴다.
+	# 둘 다 화면을 꽉 채우고 넘치는 가장자리만 자르므로 로고가 잘리지 않는다.
+	# 뒤의 그라데이션은 4:3 처럼 더 좁은 화면에서도 빈칸이 안 보이게 깔아 둔다.
+	var vs: Vector2 = (Engine.get_main_loop() as SceneTree).root.get_visible_rect().size
+	var narrow := vs.y > 0.0 and vs.x / vs.y < 1.7
+	var tex: Texture2D = load("res://textures/loading_bg_32.png" if narrow else "res://textures/loading_bg.png")
+	var grad := Gradient.new()
+	grad.set_color(0, Color8(58, 172, 238))
+	grad.set_color(1, Color8(11, 188, 201))
+	var gtex := GradientTexture2D.new()
+	gtex.gradient = grad
+	gtex.fill_from = Vector2(0, 0)
+	gtex.fill_to = Vector2(0, 1)
+	var fill := TextureRect.new()
+	fill.texture = gtex
+	fill.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	fill.stretch_mode = TextureRect.STRETCH_SCALE
+	fill.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_loading_layer.add_child(fill)
 	var art := TextureRect.new()
-	art.texture = load("res://textures/loading_bg.png")
+	art.texture = tex
 	art.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
 	art.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_COVERED
 	art.set_anchors_preset(Control.PRESET_FULL_RECT)
@@ -508,6 +530,7 @@ func _build_world_async() -> void:
 		_save_bake(hash)
 		timing.append("bake_save=%dms" % ((Time.get_ticks_usec() - tsv) / 1000))
 	_configure_basics_board()
+	_configure_challenge_shrine()
 	_align_queue_crates()
 	for npc in spawned_npcs:
 		npc.set("look_at_target", player)
@@ -531,6 +554,8 @@ func _build_world_async() -> void:
 			_animate_marker(mk)
 	if is_instance_valid(_basics_board):
 		_animate_marker(_basics_board.get_node("EnterMarker"))
+	if is_instance_valid(_challenge_shrine) and _challenge_shrine.has_node("EnterMarker"):
+		_animate_marker(_challenge_shrine.get_node("EnterMarker"))
 	_set_game_state(GameState.TITLE_LOGIN)
 	_loading_layer.queue_free()
 	is_built = true
@@ -706,7 +731,8 @@ func _try_load_bake(hash: String) -> bool:
 
 func _optimize() -> void:
 	_configure_basics_board()
-	var exclude: Array = [player, stack_tower, array_crane, orb, sort_node, _basics_board]
+	_configure_challenge_shrine()
+	var exclude: Array = [player, stack_tower, array_crane, orb, sort_node, _basics_board, _challenge_shrine]
 	exclude.append_array(array_tiles)
 	exclude.append_array(queue_crates)
 	exclude.append_array(spawned_npcs)
@@ -831,6 +857,38 @@ func _edge_point(from: Vector2, dir: Vector2) -> Vector2:
 			return p
 		p = nx
 	return p
+
+func _bridge_end(from: Vector2, dir: Vector2, width: float = 1.8, embed: float = 0.4) -> Vector2:
+	var d := dir.normalized()
+	var perp := Vector2(-d.y, d.x)
+	var center_edge := from
+	var full_edge := from
+	var has_full := false
+	for i in range(400):
+		var nx := from + d * (float(i) * 0.05)
+		if not _on_island(nx):
+			break
+		center_edge = nx
+		var all_on := true
+		for s: float in [-0.5, -0.25, 0.0, 0.25, 0.5]:
+			if not _on_island(nx + perp * (width * s)):
+				all_on = false
+				break
+		if all_on:
+			full_edge = nx
+			has_full = true
+	var edge := full_edge if has_full else center_edge
+	return edge - d * embed
+
+func _add_bridge_connected(bname: String, from_a: Vector2, dir_a: Vector2, from_b: Vector2, dir_b: Vector2, width: float) -> void:
+	var a := _bridge_end(from_a, dir_a, width, 0.4)
+	var b := _bridge_end(from_b, dir_b, width, 0.4)
+	WorldTerrain.arch_bridge(self, bname, a, b, width, TOP)
+	var seg_dir := (b - a).normalized()
+	_reserve(a, width * 0.85)
+	_reserve(a - seg_dir * 1.1, width * 0.85)
+	_reserve(b, width * 0.85)
+	_reserve(b + seg_dir * 1.1, width * 0.85)
 
 func _label3d(text: String, pos: Vector3, size: int = 40, color: Color = Color(1, 1, 1)) -> Label3D:
 	var l := Label3D.new()
@@ -957,39 +1015,25 @@ func _build_islands() -> void:
 
 func _build_bridges() -> void:
 	# Main <-> DS (West)
-	var main_w := _edge_point(Vector2(0.0, 0.0), Vector2(-1.0, 0.0))
-	var ds_e := _edge_point(Vector2(-15.5, 0.0), Vector2(1.0, 0.0))
-	WorldTerrain.arch_bridge(self, "Bridge_DS", main_w + Vector2(0.4, 0.0), ds_e - Vector2(0.4, 0.0), 1.8, TOP)
+	_add_bridge_connected("Bridge_DS", Vector2(0.0, 0.0), Vector2(-1.0, 0.0), Vector2(-15.5, 0.0), Vector2(1.0, 0.0), 1.8)
 
 	# Main <-> SQL (East)
-	var main_e := _edge_point(Vector2(0.0, 0.0), Vector2(1.0, 0.0))
-	var sql_w := _edge_point(Vector2(15.5, 0.0), Vector2(-1.0, 0.0))
-	WorldTerrain.arch_bridge(self, "Bridge_SQL", main_e - Vector2(0.4, 0.0), sql_w + Vector2(0.4, 0.0), 1.8, TOP)
+	_add_bridge_connected("Bridge_SQL", Vector2(0.0, 0.0), Vector2(1.0, 0.0), Vector2(15.5, 0.0), Vector2(-1.0, 0.0), 1.8)
 
 	# Main <-> ALGO (North)
-	var main_n := _edge_point(Vector2(0.0, 0.0), Vector2(0.0, -1.0))
-	var algo_s := _edge_point(Vector2(0.0, -14.0), Vector2(0.0, 1.0))
-	WorldTerrain.arch_bridge(self, "Bridge_ALGO", main_n + Vector2(0.0, 0.4), algo_s - Vector2(0.0, 0.4), 1.8, TOP)
+	_add_bridge_connected("Bridge_ALGO", Vector2(0.0, 0.0), Vector2(0.0, -1.0), Vector2(0.0, -14.0), Vector2(0.0, 1.0), 1.8)
 
 	# Main <-> INTRO (South-West)
-	var main_sw := _edge_point(Vector2(0.0, 5.3), Vector2(-1.0, 1.0))
-	var intro_ne := _edge_point(Vector2(-17.5, 17.5), Vector2(1.0, -1.0))
-	WorldTerrain.arch_bridge(self, "Bridge_INTRO", main_sw, intro_ne, 1.8, TOP)
+	_add_bridge_connected("Bridge_INTRO", Vector2(0.0, 5.3), Vector2(-1.0, 1.0), Vector2(-17.5, 17.5), Vector2(1.0, -1.0), 1.8)
 
 	# ALGO <-> CHALLENGE (Far North)
-	var algo_n := _edge_point(Vector2(0.0, -14.0), Vector2(0.0, -1.0))
-	var chal_s := _edge_point(Vector2(0.0, -32.5), Vector2(0.0, 1.0))
-	WorldTerrain.arch_bridge(self, "Bridge_CHALLENGE", algo_n + Vector2(0.0, -0.4), chal_s + Vector2(0.0, 0.4), 2.2, TOP)
+	_add_bridge_connected("Bridge_CHALLENGE", Vector2(0.0, -14.0), Vector2(0.0, -1.0), Vector2(0.0, -32.5), Vector2(0.0, 1.0), 2.2)
 
 	# ALGO <-> DATA (North-East)
-	var algo_e := _edge_point(Vector2(0.0, -14.0), Vector2(1.0, -0.3))
-	var data_w := _edge_point(Vector2(23.0, -17.5), Vector2(-1.0, 0.3))
-	WorldTerrain.arch_bridge(self, "Bridge_DATA_ALGO", algo_e, data_w, 1.8, TOP)
+	_add_bridge_connected("Bridge_DATA_ALGO", Vector2(0.0, -14.0), Vector2(1.0, -0.3), Vector2(23.0, -17.5), Vector2(-1.0, 0.3), 1.8)
 
 	# SQL <-> DATA
-	var sql_n := _edge_point(Vector2(15.5, -1.0), Vector2(0.6, -1.0))
-	var data_s := _edge_point(Vector2(23.0, -17.5), Vector2(-0.6, 1.0))
-	WorldTerrain.arch_bridge(self, "Bridge_DATA_SQL", sql_n, data_s, 1.8, TOP)
+	_add_bridge_connected("Bridge_DATA_SQL", Vector2(15.5, -1.0), Vector2(0.6, -1.0), Vector2(23.0, -17.5), Vector2(-0.6, 1.0), 1.8)
 
 
 # ============================================================================
@@ -1261,29 +1305,32 @@ func _build_challenge_island() -> void:
 
 	# 2. 크리스탈 천체 전망대 제단 및 기둥 파빌리온 신전 (중앙)
 	# solid=false로 생성하여 사각 박스로 인한 허공 보행 버그를 방지하고 정밀 실린더 콜라이더 적용
-	_spawn("OBJ40_column_pavilion", Vector3(c.x, TOP, c.y - 1.5), 0.0, 1.15)
-	_spawn("OBJ39_crystal_observatory", Vector3(c.x, TOP + 0.1, c.y - 1.5), 0.0, 1.0)
+	const TEMPLE_SCALE := 0.9
+	var temple_base := Vector3(c.x, TOP, c.y - 1.5)
+	var temple_point := func(offset: Vector3) -> Vector3: return temple_base + offset * TEMPLE_SCALE
+	_spawn("OBJ40_column_pavilion", temple_base, 0.0, 1.15 * TEMPLE_SCALE)
+	_spawn("OBJ39_crystal_observatory", temple_base + Vector3.UP * 0.1, 0.0, TEMPLE_SCALE)
 
 	# 신전 전면 계단 경사로 콜라이더 (원형 신전으로 자연스럽게 걸어 진입)
-	_collider(Vector3(c.x, TOP + 0.65, c.y + 0.7), Vector3(3.0, 0.3, 2.2), Vector3(30.0, 0.0, 0.0))
-	_collider(Vector3(c.x, TOP + 1.15, c.y - 0.3), Vector3(2.8, 0.35, 0.6))
+	_collider(temple_point.call(Vector3(0.0, 0.65, 2.2)), Vector3(3.0, 0.3, 2.2) * TEMPLE_SCALE, Vector3(30.0, 0.0, 0.0))
+	_collider(temple_point.call(Vector3(0.0, 1.15, 1.2)), Vector3(2.8, 0.35, 0.6) * TEMPLE_SCALE)
 	# 계단 측면 낙하/공중보행 방지 난간
-	_collider(Vector3(c.x - 1.55, TOP + 1.0, c.y + 0.6), Vector3(0.2, 1.2, 2.2))
-	_collider(Vector3(c.x + 1.55, TOP + 1.0, c.y + 0.6), Vector3(0.2, 1.2, 2.2))
+	_collider(temple_point.call(Vector3(-1.55, 1.0, 2.1)), Vector3(0.2, 1.2, 2.2) * TEMPLE_SCALE)
+	_collider(temple_point.call(Vector3(1.55, 1.0, 2.1)), Vector3(0.2, 1.2, 2.2) * TEMPLE_SCALE)
 
 	# [핵심] 신전 상부 원형 바닥 정밀 실린더 콜라이더 (사각 박스로 인한 공중 보행 버그 완전 해결!)
 	# 원형 회랑 직경에 100% 일치하도록 원형 실린더 콜라이더 적용
-	_cylinder_collider(Vector3(c.x, TOP + 1.15, c.y - 1.5), 3.05, 0.35)
+	_cylinder_collider(temple_point.call(Vector3(0.0, 1.15, 0.0)), 3.05 * TEMPLE_SCALE, 0.35 * TEMPLE_SCALE)
 
 	# 중앙 크리스탈 제단 콜라이더
-	_collider(Vector3(c.x, TOP + 1.8, c.y - 1.5), Vector3(1.2, 1.6, 1.2))
+	_collider(temple_point.call(Vector3(0.0, 1.8, 0.0)), Vector3(1.2, 1.6, 1.2) * TEMPLE_SCALE)
 
 	# 신전 기둥 라인을 따르는 외곽 방호벽 (원형 회랑 내부에서 조망하되 허공으로 떨어지지 않게 보호)
-	_collider(Vector3(c.x, TOP + 2.0, c.y - 4.45), Vector3(5.6, 1.8, 0.3))     # 북측 후면 (바다 방향)
-	_collider(Vector3(c.x - 2.95, TOP + 2.0, c.y - 1.5), Vector3(0.3, 1.8, 5.4))    # 서측 기둥 라인
-	_collider(Vector3(c.x + 2.95, TOP + 2.0, c.y - 1.5), Vector3(0.3, 1.8, 5.4))     # 동측 기둥 라인
-	_collider(Vector3(c.x - 2.25, TOP + 2.0, c.y + 0.65), Vector3(1.4, 1.8, 0.3))   # 남서 전면 기둥 날개
-	_collider(Vector3(c.x + 2.25, TOP + 2.0, c.y + 0.65), Vector3(1.4, 1.8, 0.3))    # 남동 전면 기둥 날개
+	_collider(temple_point.call(Vector3(0.0, 2.0, -2.95)), Vector3(5.6, 1.8, 0.3) * TEMPLE_SCALE)     # 북측 후면 (바다 방향)
+	_collider(temple_point.call(Vector3(-2.95, 2.0, 0.0)), Vector3(0.3, 1.8, 5.4) * TEMPLE_SCALE)    # 서측 기둥 라인
+	_collider(temple_point.call(Vector3(2.95, 2.0, 0.0)), Vector3(0.3, 1.8, 5.4) * TEMPLE_SCALE)     # 동측 기둥 라인
+	_collider(temple_point.call(Vector3(-2.25, 2.0, 2.15)), Vector3(1.4, 1.8, 0.3) * TEMPLE_SCALE)   # 남서 전면 기둥 날개
+	_collider(temple_point.call(Vector3(2.25, 2.0, 2.15)), Vector3(1.4, 1.8, 0.3) * TEMPLE_SCALE)    # 남동 전면 기둥 날개
 
 	# 4. 트로피 깃발 & 황동 난간
 	_spawn("55_banner_trophy", Vector3(c.x - 1.8, TOP, c.y + 4.5), 20.0, 1.0, true)
@@ -1496,10 +1543,36 @@ func _switch_to_2d() -> void:
 	if nm:
 		nm.call("send_custom_event", "terminal_entered", {"zone": "COMPUTER_MINIGAME"})
 	var menu: Node = (load("res://scenes/Main.tscn") as PackedScene).instantiate()
+	Sfx.play("enter")
 	cached_world = self
 	root.remove_child(self)
 	root.add_child(menu)
 	tree.current_scene = menu
+	root.content_scale_mode = Window.CONTENT_SCALE_MODE_CANVAS_ITEMS
+	root.content_scale_aspect = Window.CONTENT_SCALE_ASPECT_KEEP
+	root.content_scale_size = GAME_2D_SIZE
+
+func _open_final_challenge() -> void:
+	if _zoom_busy:
+		return
+	if player != null:
+		saved_player_pos = player.global_position
+		saved_cam_yaw = player.cam_yaw
+		player.velocity = Vector3.ZERO
+		player.set("can_move", false)
+	if msg_label != null:
+		msg_label.text = ""
+	var tree := get_tree()
+	var root := tree.root
+	var nm = root.get_node_or_null("NetworkManager")
+	if nm:
+		nm.call("send_custom_event", "terminal_entered", {"zone": "FINAL_CHALLENGE"})
+	var stage: Node = (load("res://scenes/stages/CHALLENGE01_CodeBot.tscn") as PackedScene).instantiate()
+	Sfx.play("enter")
+	cached_world = self
+	root.remove_child(self)
+	root.add_child(stage)
+	tree.current_scene = stage
 	root.content_scale_mode = Window.CONTENT_SCALE_MODE_CANVAS_ITEMS
 	root.content_scale_aspect = Window.CONTENT_SCALE_ASPECT_KEEP
 	root.content_scale_size = GAME_2D_SIZE
@@ -1590,6 +1663,7 @@ func _talk_to_npc(npc: Node3D) -> void:
 		if t != "":
 			pages.append(t)
 	var nid: String = String(npc.get_meta("npc_id", npc.name)).left(5)
+	Sfx.play("boing")
 	_open_npc_dialog(String(npc.get_meta("npc_name", "NPC")), load("res://textures/npc_portraits/%s_portrait.png" % nid), pages)
 
 # ---------- NPC 대화창 (화면 하단: 초상화 + 이름표 + 말풍선) ----------
@@ -1696,6 +1770,7 @@ func _show_dlg_page() -> void:
 	_dlg_tween.tween_property(npc_dlg_text, "visible_ratio", 1.0, maxf(0.25, npc_dlg_text.text.length() * 0.03))
 
 func _advance_npc_dialog() -> void:
+	Sfx.play("talk")
 	if npc_dlg_text.visible_ratio < 1.0:
 		if _dlg_tween:
 			_dlg_tween.kill()
@@ -1777,7 +1852,8 @@ func _build_hud() -> void:
 	ui_canvas.add_child(hud_root)
 
 	_build_ingame_hud(ui_canvas)
-	_build_camera_debug_panel(ui_canvas)
+	if NetworkManager.debug_enabled:
+		_build_camera_debug_panel(ui_canvas)
 	_build_title_modal(ui_canvas)
 	_build_recovery_modal(ui_canvas)
 	_build_lobby_modal(ui_canvas)
@@ -1799,6 +1875,26 @@ func _configure_basics_board() -> void:
 		var marker := _make_enter_marker()
 		marker.position = Vector3(0, 2.15, 0)
 		_basics_board.add_child(marker)
+
+func _configure_challenge_shrine() -> void:
+	if not is_instance_valid(_challenge_shrine):
+		for node in find_children("*", "Node3D", true, false):
+			if node.name == "OBJ39_crystal_observatory":
+				_challenge_shrine = node
+				break
+	if is_instance_valid(_challenge_shrine) and not _challenge_shrine.has_node("EnterMarker"):
+		var marker := _make_enter_marker()
+		var roof_height := _local_aabb(_challenge_shrine).end.y
+		var shrine_scale := _challenge_shrine.scale.y
+		marker.position = Vector3.UP * (roof_height + 0.55 / shrine_scale)
+		marker.scale = Vector3.ONE * (1.4 / shrine_scale)
+		_challenge_shrine.add_child(marker)
+
+func _near_challenge_shrine() -> bool:
+	if not is_instance_valid(_challenge_shrine) or player == null:
+		return false
+	var interact_pt := _challenge_shrine.global_position + Vector3(0.0, 0.0, 1.2)
+	return player.global_position.distance_to(interact_pt) < SHRINE_INTERACT_DIST
 
 func _basics_open() -> bool:
 	return is_instance_valid(_basics_guide) and _basics_guide.visible
@@ -1842,21 +1938,20 @@ func _build_ingame_hud(canvas: CanvasLayer) -> void:
 	top_spacer.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	top_h.add_child(top_spacer)
 
-	# Live Test Bot toggle button (Top Right, right next to Camera Debug)
-	test_bot_btn = Button.new()
-	test_bot_btn.text = "🤖 테스트 봇 (F5)"
-	test_bot_btn.custom_minimum_size = Vector2(152, 36)
-	_apply_btn_styles_g(test_bot_btn, Color(0.08, 0.38, 0.32, 0.90), Color(0.12, 0.52, 0.43, 0.98), Color.WHITE, 14)
-	test_bot_btn.pressed.connect(_on_test_bot_btn_pressed)
-	top_h.add_child(test_bot_btn)
+	if NetworkManager.debug_enabled:
+		test_bot_btn = Button.new()
+		test_bot_btn.text = "🤖 테스트 봇 (F5)"
+		test_bot_btn.custom_minimum_size = Vector2(152, 36)
+		_apply_btn_styles_g(test_bot_btn, Color(0.08, 0.38, 0.32, 0.90), Color(0.12, 0.52, 0.43, 0.98), Color.WHITE, 14)
+		test_bot_btn.pressed.connect(_on_test_bot_btn_pressed)
+		top_h.add_child(test_bot_btn)
 
-	# Camera Debug toggle button (Top Right)
-	cam_debug_btn = Button.new()
-	cam_debug_btn.text = "📷 카메라 디버그 (F4)"
-	cam_debug_btn.custom_minimum_size = Vector2(170, 36)
-	_apply_btn_styles_g(cam_debug_btn, Color(0.12, 0.16, 0.24, 0.85), Color(0.20, 0.28, 0.40, 0.95), Color.WHITE, 14)
-	cam_debug_btn.pressed.connect(func(): cam_debug_panel.visible = not cam_debug_panel.visible)
-	top_h.add_child(cam_debug_btn)
+		cam_debug_btn = Button.new()
+		cam_debug_btn.text = "📷 카메라 디버그 (F4)"
+		cam_debug_btn.custom_minimum_size = Vector2(170, 36)
+		_apply_btn_styles_g(cam_debug_btn, Color(0.12, 0.16, 0.24, 0.85), Color(0.20, 0.28, 0.40, 0.95), Color.WHITE, 14)
+		cam_debug_btn.pressed.connect(func(): cam_debug_panel.visible = not cam_debug_panel.visible)
+		top_h.add_child(cam_debug_btn)
 
 	# Profile pill
 	profile_pill = PanelContainer.new()
@@ -1897,14 +1992,17 @@ func _build_ingame_hud(canvas: CanvasLayer) -> void:
 	prompt_label.modulate = Color(1.0, 1.0, 1.0)
 	vb.add_child(prompt_label)
 
-	fps_label = _hud_label(15)
-	fps_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
-	fps_label.visible = false
-	vb.add_child(fps_label)
+	if NetworkManager.debug_enabled:
+		fps_label = _hud_label(15)
+		fps_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+		fps_label.visible = false
+		vb.add_child(fps_label)
 
 	help_label = _hud_label(15)
 	help_label.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
-	help_label.text = "WASD/방향키: 이동  |  Space: 점프  |  Shift: 달리기  |  E: 상호작용/컴퓨터(2D게임)/대화  |  1~7: 섬 빠른이동  |  F4: 카메라 디버거  |  Tab: 가이드 토글"
+	help_label.text = "WASD/방향키: 이동  |  Space: 점프  |  Shift: 달리기  |  E: 상호작용/컴퓨터(2D게임)/대화  |  1~7: 섬 빠른이동  |  Tab: 가이드 토글"
+	if NetworkManager.debug_enabled:
+		help_label.text += "  |  F4: 카메라 디버거  |  F6: 전송 디버그"
 	vb.add_child(help_label)
 
 func _hud_label(size: int) -> Label:
@@ -2483,13 +2581,21 @@ func _refresh_pause_menu_ui() -> void:
 
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_WM_CLOSE_REQUEST:
-		if game_state == GameState.PLAYING or game_state == GameState.PAUSED_MENU:
-			_save_current_state()
+		save_for_quit()
+
+## 창을 닫을 때 저장. NetworkManager 가 종료 알림을 먼저 받으면 이 함수를 직접 불러, 저장을 서버로 마저 보낸다.
+func save_for_quit() -> void:
+	if game_state == GameState.PLAYING or game_state == GameState.PAUSED_MENU:
+		_save_current_state()
 
 func _save_current_state() -> void:
 	if current_user.is_empty():
 		return
-	var pp: Vector3 = player.global_position if player != null else Vector3(0.0, 1.08, 12.15)
+	var pp: Vector3 = Vector3(0.0, 1.08, 12.15)
+	if player != null and player.is_inside_tree():
+		pp = player.global_position
+	elif saved_player_pos != Vector3.ZERO:
+		pp = saved_player_pos  # 미니게임 중(월드가 트리 밖)에는 컴퓨터 앞 위치를 저장
 	user_save_data["difficulty"] = current_difficulty
 	user_save_data["score"] = quiz_score
 	user_save_data["player_pos"] = [pp.x, pp.y, pp.z]
@@ -2497,7 +2603,7 @@ func _save_current_state() -> void:
 	user_save_data["minigame_cleared"] = MiniGameBase.get_account_progress()
 	user_save_data["has_saved_game"] = true
 	AuthManager.save_user_progress(current_user, user_save_data)
-	var nm = get_node_or_null("/root/NetworkManager")
+	var nm = (Engine.get_main_loop() as SceneTree).root.get_node_or_null("NetworkManager")
 	if nm and nm.has_method("sync_cloud_save"):
 		nm.call("sync_cloud_save", current_user, user_save_data)
 
@@ -2527,40 +2633,93 @@ func _next_quiz() -> void:
 	quiz_index[q_key] = quiz_index.get(q_key, 0) + 1
 	_open_quiz_for_zone(_zone_name)
 
+## 타이틀 로고: 글자마다 색이 다른 굵은 외곽선 "코딱지" + 리본 부제. 글자가 살짝 위아래로 흔들린다.
+func _build_game_logo() -> Control:
+	var header := VBoxContainer.new()
+	header.name = "GameLogo"
+	header.set_anchors_and_offsets_preset(Control.PRESET_TOP_WIDE)
+	header.offset_top = 10.0
+	header.offset_bottom = 170.0
+	header.add_theme_constant_override("separation", 0)
+	header.alignment = BoxContainer.ALIGNMENT_CENTER
+	header.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var bold: Font = load("res://fonts/NotoSansKR_Bold.tres")
+	var ink := Color("2a1f4a")
+	var letters := HBoxContainer.new()
+	letters.alignment = BoxContainer.ALIGNMENT_CENTER
+	letters.add_theme_constant_override("separation", 2)
+	letters.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	header.add_child(letters)
+	var cols := [Color("ffd23f"), Color("ff86a8"), Color("b99cff")]
+	var word := "코딱지"
+	for i in word.length():
+		# 흔들림 애니메이션은 컨테이너가 위치를 덮어쓰지 않도록 안쪽 Label 에 준다
+		var slot := Control.new()
+		slot.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		var glyph_w := bold.get_string_size(word[i], HORIZONTAL_ALIGNMENT_LEFT, -1, 88).x
+		slot.custom_minimum_size = Vector2(glyph_w + 8, 118)
+		letters.add_child(slot)
+		var ch := Label.new()
+		ch.text = word[i]
+		ch.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		ch.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		ch.size = Vector2(glyph_w + 8, 118)
+		var ls := LabelSettings.new()
+		ls.font = bold
+		ls.font_size = 88
+		ls.font_color = cols[i]
+		ls.outline_size = 18
+		ls.outline_color = ink
+		ls.shadow_color = Color(0.08, 0.04, 0.18, 0.75)
+		ls.shadow_size = 18
+		ls.shadow_offset = Vector2(0, 7)
+		ch.label_settings = ls
+		slot.add_child(ch)
+		var tw := ch.create_tween().set_loops()
+		tw.tween_interval(0.18 * i + 0.01)
+		tw.tween_property(ch, "position:y", -7.0, 0.55).as_relative().set_trans(Tween.TRANS_SINE)
+		tw.tween_property(ch, "position:y", 7.0, 0.55).as_relative().set_trans(Tween.TRANS_SINE)
+		tw.tween_interval(0.37 - 0.18 * i)
+	var ribbon_row := CenterContainer.new()
+	ribbon_row.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	header.add_child(ribbon_row)
+	var ribbon := PanelContainer.new()
+	ribbon.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var sb := StyleBoxFlat.new()
+	sb.bg_color = Color("fff3dc")
+	sb.border_color = ink
+	sb.set_border_width_all(4)
+	sb.set_corner_radius_all(10)
+	sb.content_margin_left = 26
+	sb.content_margin_right = 26
+	sb.content_margin_top = 4
+	sb.content_margin_bottom = 6
+	sb.shadow_color = Color(0.08, 0.04, 0.18, 0.55)
+	sb.shadow_size = 6
+	sb.shadow_offset = Vector2(0, 4)
+	ribbon.add_theme_stylebox_override("panel", sb)
+	ribbon_row.add_child(ribbon)
+	var sub := RichTextLabel.new()
+	sub.bbcode_enabled = true
+	sub.fit_content = true
+	sub.autowrap_mode = TextServer.AUTOWRAP_OFF
+	sub.scroll_active = false
+	sub.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	sub.add_theme_font_override("normal_font", bold)
+	sub.add_theme_font_size_override("normal_font_size", 22)
+	sub.add_theme_color_override("default_color", ink)
+	sub.text = "[color=#e0a400]코[/color]딩의 원리를 [color=#e8517e]딱[/color] 깨우치는 [color=#7b5cff]지[/color]름길"
+	ribbon.add_child(sub)
+	return header
+
 func _build_title_modal(canvas: CanvasLayer) -> void:
 	title_modal = Control.new()
 	title_modal.name = "TitleModal"
 	title_modal.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	canvas.add_child(title_modal)
 
-	# [1. 상단 중앙 타이틀: NODEVERSE / 연결된 배움의 세계]
-	var top_header := VBoxContainer.new()
-	top_header.set_anchors_and_offsets_preset(Control.PRESET_TOP_WIDE)
-	top_header.offset_top = 28.0
-	top_header.offset_bottom = 125.0
-	top_header.add_theme_constant_override("separation", 6)
-	top_header.alignment = BoxContainer.ALIGNMENT_CENTER
-	top_header.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	title_modal.add_child(top_header)
-
-	var title_lbl := Label.new()
-	title_lbl.text = "NODEVERSE"
-	title_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	title_lbl.add_theme_font_size_override("font_size", 54)
-	title_lbl.add_theme_color_override("font_color", Color(1.0, 1.0, 1.0))
-	title_lbl.add_theme_color_override("font_shadow_color", Color(0.04, 0.16, 0.22, 0.92))
-	title_lbl.add_theme_constant_override("shadow_offset_y", 4)
-	title_lbl.add_theme_constant_override("shadow_outline_size", 5)
-	top_header.add_child(title_lbl)
-
-	var sub_lbl := Label.new()
-	sub_lbl.text = "연결된 배움의 세계"
-	sub_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	sub_lbl.add_theme_font_size_override("font_size", 19)
-	sub_lbl.add_theme_color_override("font_color", Color(0.88, 0.96, 0.98))
-	sub_lbl.add_theme_color_override("font_shadow_color", Color(0.04, 0.16, 0.22, 0.80))
-	sub_lbl.add_theme_constant_override("shadow_offset_y", 2)
-	top_header.add_child(sub_lbl)
+	# [1. 상단 중앙 타이틀: 코딱지 / 코딩의 원리를 딱 깨우치는 지름길]
+	title_modal.add_child(_build_game_logo())
 
 	# [2. 우측 아이보리 로그인/회원가입 폼 카드 (사이즈 세로 축소: 높이 430px)]
 	var right_card := PanelContainer.new()
@@ -2769,6 +2928,20 @@ func _build_title_modal(canvas: CanvasLayer) -> void:
 	)
 	guest_btn.pressed.connect(func(): _on_guest_login())
 	form_vb.add_child(guest_btn)
+
+	# 전체화면이라 창 닫기 버튼이 없으므로 종료 버튼을 둔다
+	var quit_btn := Button.new()
+	quit_btn.text = "게임 종료"
+	quit_btn.custom_minimum_size = Vector2(0, 30)
+	quit_btn.add_theme_font_size_override("font_size", 12.5)
+	_apply_btn_styles(quit_btn,
+		Color(0.93, 0.89, 0.86),
+		Color(0.96, 0.84, 0.82),
+		Color(0.55, 0.16, 0.14),
+		Color(0.83, 0.70, 0.66), 10, 1
+	)
+	quit_btn.pressed.connect(func(): quit_game())
+	form_vb.add_child(quit_btn)
 
 	# 아이디 찾기 / 비밀번호 재설정 링크 행
 	var help_links_row := HBoxContainer.new()
@@ -3141,7 +3314,9 @@ func _on_login_success(username: String, save_data: Dictionary, server_pid: Stri
 				nm.call("set_active_player_id", resolved_pid)
 			else:
 				nm.call("_update_player_id")
-	if bool(user_save_data.get("has_saved_game", false)):
+	# 게스트는 이어하기 없이 항상 새로 시작한다.
+	var is_guest := username == "Guest" or username.is_empty()
+	if not is_guest and bool(user_save_data.get("has_saved_game", false)):
 		_set_game_state(GameState.DIFFICULTY_SELECT)
 	else:
 		_on_start_new_game("NOVICE")
@@ -3163,7 +3338,7 @@ func _build_lobby_modal(canvas: CanvasLayer) -> void:
 	lobby_modal.add_child(center)
 
 	var panel := PanelContainer.new()
-	panel.custom_minimum_size = Vector2(620, 250)
+	panel.custom_minimum_size = Vector2(620, 0)
 	panel.add_theme_stylebox_override("panel", _style_panel_flat(
 		Color(0.985, 0.973, 0.941, 0.98),
 		Color(0.86, 0.82, 0.75),
@@ -3175,7 +3350,7 @@ func _build_lobby_modal(canvas: CanvasLayer) -> void:
 	vb.add_theme_constant_override("separation", 18)
 	panel.add_child(vb)
 
-	# 1. 상단 헤더 행 (좌: 브레드크럼 + 환영 타이틀 / 우: 로그아웃 버튼)
+	# 1. 상단 헤더 (브레드크럼 + 환영 타이틀)
 	var top_row := HBoxContainer.new()
 	vb.add_child(top_row)
 
@@ -3184,7 +3359,7 @@ func _build_lobby_modal(canvas: CanvasLayer) -> void:
 	top_row.add_child(title_v)
 
 	var breadcrumb := Label.new()
-	breadcrumb.text = "NODEVERSE / 여정 시작"
+	breadcrumb.text = "코딱지 / 여정 시작"
 	breadcrumb.add_theme_font_size_override("font_size", 12.5)
 	breadcrumb.add_theme_color_override("font_color", Color(0.098, 0.482, 0.533))
 	title_v.add_child(breadcrumb)
@@ -3194,23 +3369,6 @@ func _build_lobby_modal(canvas: CanvasLayer) -> void:
 	welcome_lbl.add_theme_font_size_override("font_size", 24)
 	welcome_lbl.add_theme_color_override("font_color", Color(0.106, 0.188, 0.204))
 	title_v.add_child(welcome_lbl)
-
-	var top_spacer := Control.new()
-	top_spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	top_row.add_child(top_spacer)
-
-	var logout_btn := Button.new()
-	logout_btn.text = "로그아웃"
-	logout_btn.custom_minimum_size = Vector2(96, 36)
-	logout_btn.add_theme_font_size_override("font_size", 13.5)
-	_apply_btn_styles(logout_btn,
-		Color(0.929, 0.906, 0.843),
-		Color(0.894, 0.867, 0.796),
-		Color(0.227, 0.259, 0.267),
-		Color(0.816, 0.776, 0.698), 10, 1.5
-	)
-	logout_btn.pressed.connect(func(): _on_logout())
-	top_row.add_child(logout_btn)
 
 	# 2. [이전 여정 이어하기 / 처음부터 시작] 배너
 	var continue_panel := PanelContainer.new()
@@ -3275,7 +3433,7 @@ func _on_select_difficulty(diff_key: String = "NOVICE") -> void:
 	user_save_data["difficulty"] = current_difficulty
 	_save_current_state()
 	_set_game_state(GameState.PLAYING)
-	_show_msg("✨ NODEVERSE 탐험을 시작합니다!", 3.0)
+	_show_msg("✨ 코딱지 탐험을 시작합니다!", 3.0)
 
 func _on_start_new_game(diff_key: String = "NOVICE") -> void:
 	current_difficulty = diff_key
@@ -3321,7 +3479,7 @@ func _build_pause_modal(canvas: CanvasLayer) -> void:
 	pause_modal.add_child(center)
 
 	var panel := PanelContainer.new()
-	panel.custom_minimum_size = Vector2(500, 420)
+	panel.custom_minimum_size = Vector2(520, 420)
 	panel.add_theme_stylebox_override("panel", _style_panel(Color(0.06, 0.09, 0.16, 0.96), Color(0.24, 0.88, 1.0, 0.9), 16, 28))
 	center.add_child(panel)
 
@@ -3330,7 +3488,7 @@ func _build_pause_modal(canvas: CanvasLayer) -> void:
 	panel.add_child(vb)
 
 	var title := Label.new()
-	title.text = "⚙️ NODEVERSE SYSTEM MENU"
+	title.text = "⚙️ 코딱지 메뉴"
 	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	title.add_theme_font_size_override("font_size", 22)
 	title.modulate = Color(0.25, 0.95, 1.0)
@@ -3386,11 +3544,59 @@ func _build_pause_modal(canvas: CanvasLayer) -> void:
 	btn_v.add_child(quality_btn)
 	_refresh_quality_btn()
 
+	# 소리: 배경음 / 효과음 크기 + 끄기 (user://audio_settings.cfg 에 저장)
+	Sfx.load_settings_now()
+	var on_sfx := func(v: float) -> void:
+		Sfx.set_sfx_volume(v)
+		Sfx.play("place")   # 바꾼 크기를 바로 들어 보게
+	btn_v.add_child(_audio_row("🎵 배경음", Sfx.bgm_volume, Sfx.bgm_muted, Sfx.set_bgm_volume, Sfx.set_bgm_muted))
+	btn_v.add_child(_audio_row("🔊 효과음", Sfx.sfx_volume, Sfx.sfx_muted, on_sfx, Sfx.set_sfx_muted))
+
 	var logout_btn := Button.new()
 	logout_btn.text = "🚪 타이틀로 나가기 / 로그아웃"
 	logout_btn.custom_minimum_size = Vector2(0, 44)
 	logout_btn.pressed.connect(func(): _on_logout())
 	btn_v.add_child(logout_btn)
+
+	var quit_btn := Button.new()
+	quit_btn.text = "⏻ 게임 종료"
+	quit_btn.custom_minimum_size = Vector2(0, 44)
+	quit_btn.pressed.connect(func(): quit_game())
+	btn_v.add_child(quit_btn)
+
+## 게임 종료 버튼: 창 닫기와 같은 길로 끝낸다 (NetworkManager 가 진행 저장 + 서버 전송 + 종료 기록 후 종료).
+func quit_game() -> void:
+	get_tree().root.propagate_notification(NOTIFICATION_WM_CLOSE_REQUEST)
+	get_tree().quit()
+
+## 소리 크기 한 줄: [이름] [슬라이더] [끄기]
+func _audio_row(label_text: String, value: float, muted: bool, on_value: Callable, on_mute: Callable) -> Control:
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 10)
+	var lbl := Label.new()
+	lbl.text = label_text
+	lbl.custom_minimum_size = Vector2(96, 0)
+	lbl.add_theme_font_size_override("font_size", 16)
+	row.add_child(lbl)
+	var slider := HSlider.new()
+	slider.min_value = 0.0
+	slider.max_value = 1.0
+	slider.step = 0.05
+	slider.value = value
+	slider.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	slider.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	slider.custom_minimum_size = Vector2(0, 28)
+	slider.drag_ended.connect(func(_changed: bool): on_value.call(slider.value))
+	slider.value_changed.connect(func(v: float):
+		if not slider.has_focus() or not Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT):
+			on_value.call(v))
+	row.add_child(slider)
+	var mute := CheckBox.new()
+	mute.text = "끄기"
+	mute.button_pressed = muted
+	mute.toggled.connect(func(on: bool): on_mute.call(on))
+	row.add_child(mute)
+	return row
 
 func _refresh_quality_btn() -> void:
 	if quality_btn != null:
@@ -3738,25 +3944,25 @@ func _process(delta: float) -> void:
 	match z:
 		"MAIN":
 			zone_label.text = "🏰 메인 섬 (Main Hub) — 중앙 수정 비콘 & 마을 광장"
-			prompt_label.text = "[E] 비콘 상호작용  |  [T] 퀴즈  |  [F4] 카메라 디버그 & 시점 고정  |  [1~7] 빠른 이동"
+			prompt_label.text = "[E] 비콘 상호작용  |  [T] 퀴즈  |  [1~7] 빠른 이동"
 		"INTRO":
 			zone_label.text = "📖 입문 섬 (Intro Basics) — 순서도 논리 칠판 & 마법서 제단"
-			prompt_label.text = "[E] 로직 보드 탐색  |  [T] 기초 프로그래밍 퀴즈  |  [F4] 카메라 디버그"
+			prompt_label.text = "[E] 로직 보드 탐색  |  [T] 기초 프로그래밍 퀴즈"
 		"DS":
 			zone_label.text = "📦 자료구조 섬 (Data Structures) — ARRAY · LIST · STACK · QUEUE"
-			prompt_label.text = "[E] 자료구조 조작  |  [Q] Pop/Dequeue  |  [T] 퀴즈  |  [F4] 카메라 디버그"
+			prompt_label.text = "[E] 자료구조 조작  |  [Q] Pop/Dequeue  |  [T] 퀴즈"
 		"SQL":
 			zone_label.text = "🏛️ SQL 섬 (Database & Query) — DB 타워 · 아카이브 · Y형 수로"
-			prompt_label.text = "[E] SELECT/JOIN 쿼리 실행  |  [T] SQL 퀴즈  |  [F4] 카메라 디버그"
+			prompt_label.text = "[E] SELECT/JOIN 쿼리 실행  |  [T] SQL 퀴즈"
 		"ALGO":
 			zone_label.text = "⚡ 알고리즘 섬 (Algorithms) — 정렬 계단 · 5노드 그래프 · 미로 정원"
-			prompt_label.text = "[E] 정렬/BFS/미로 실행  |  [T] 알고리즘 퀴즈  |  [F4] 카메라 디버그"
+			prompt_label.text = "[E] 정렬/BFS/미로 실행  |  [T] 알고리즘 퀴즈"
 		"DATA":
 			zone_label.text = "🔭 데이터 탐험 섬 (Data Exploration) — 수목 전망대 & 탐험 나침반 & 히스토그램"
-			prompt_label.text = "[E] 히스토그램/전망대 관측  |  [T] 데이터 분석 퀴즈  |  [F4] 카메라 디버그"
+			prompt_label.text = "[E] 히스토그램/전망대 관측  |  [T] 데이터 분석 퀴즈"
 		"CHALLENGE":
 			zone_label.text = "👑 종합 도전 섬 (Grand Challenge) — 정상 천체 판테온 & 영예의 회랑"
-			prompt_label.text = "[E] 마스터 판테온 트로피 도전  |  [T] 종합 퀴즈  |  [F4] 카메라 디버그"
+			prompt_label.text = "[E] 최종 도전: 로봇 코드 자동화  |  [T] 종합 퀴즈"
 
 	# NPC & 컴퓨터 터미널 감지
 	var near_npc: Node3D = null
@@ -3777,6 +3983,9 @@ func _process(delta: float) -> void:
 
 	if _near_basics_board():
 		prompt_label.text = "📖 [E] 게시판 읽기  ➜  기본 조작·학습 안내" + (" · 확인 완료" if _basics_completed else "")
+		prompt_label.modulate = Color(1.0, 0.95, 0.35)
+	elif _near_challenge_shrine():
+		prompt_label.text = "👑 [E] 판테온 신전 도전  ➜  최종 도전 (로봇 코드 자동화)"
 		prompt_label.modulate = Color(1.0, 0.95, 0.35)
 	elif near_comp:
 		var terminal := _nearest_terminal()
@@ -3833,7 +4042,7 @@ func _unhandled_input(event: InputEvent) -> void:
 			elif game_state == GameState.PLAYING:
 				if ek.keycode == KEY_TAB:
 					help_label.visible = not help_label.visible
-				elif ek.keycode == KEY_F3:
+				elif ek.keycode == KEY_F3 and fps_label != null:
 					fps_label.visible = not fps_label.visible
 				elif ek.keycode == KEY_E:
 					_on_interact()
@@ -3883,6 +4092,9 @@ func _on_interact() -> void:
 	if _near_basics_board():
 		_open_basics_board()
 		return
+	if _near_challenge_shrine():
+		_open_final_challenge()
+		return
 
 	# 1. 컴퓨터 터미널 (2D 미니게임)
 	for cp: Vector3 in computer_positions:
@@ -3904,7 +4116,7 @@ func _on_interact() -> void:
 		"DATA":
 			_show_msg("📊 [데이터 탐험대] 히스토그램과 나침반 네트워크를 분석했습니다! (+15 EXP)", 3.0)
 		"CHALLENGE":
-			_show_msg("🏆 [판테온 신전] 최고 난이도 아키텍처 마스터 트로피에 도달했습니다! (+30 EXP)", 3.0)
+			_open_final_challenge()
 		"DS":
 			if pp.x < -18.0:
 				_array_swap()

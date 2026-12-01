@@ -15,7 +15,7 @@ from django.utils import timezone
 from django.views.decorators.http import require_GET
 
 from accounts.views import admin_page, api
-from .catalog import AREAS, CATALOG, classify
+from .catalog import AREAS, CATALOG, classify, tag_for
 from .models import GameAccount, GameLoginRecord
 from .mongo import database
 from .pipeline_events import EVENT_LABELS, member_keys
@@ -238,9 +238,16 @@ def members_page(request):
         'failed_today': GameLoginRecord.objects.filter(success=False, occurred_at__gte=day_start).count(),
     }
     peak = max([daily.get(d, 0) for d in week] + [1])
+    points = []  # daily-login line chart, viewBox 0 0 600 190 (plot area x 40..580, y 20..160)
+    for index, d in enumerate(week):
+        points.append({'date': d, 'count': daily.get(d, 0), 'pct': round(100 * daily.get(d, 0) / peak),
+                       'x': round(40 + index * 540 / max(len(week) - 1, 1), 1),
+                       'y': round(160 - 140 * daily.get(d, 0) / peak, 1)})
+    line = ' '.join(f"{p['x']},{p['y']}" for p in points)
     return render(request, 'telemetry/members.html', {
         'page': page, 'rows': rows, 'query': query, 'stats': stats, 'total_games': len(CATALOG),
-        'week': [{'date': d, 'count': daily.get(d, 0), 'pct': round(100 * daily.get(d, 0) / peak)} for d in week],
+        'week': points, 'week_line': line, 'week_area': f"40,160 {line} 580,160", 'week_peak': peak,
+        'week_total': sum(p['count'] for p in points),
         'recent': GameLoginRecord.objects.select_related('player').order_by('-occurred_at')[:15],
     })
 
@@ -261,7 +268,7 @@ def play_history(player, install_ids, limit=60):
     games = {}
     for d in docs:
         code = d.get('minigame_id') or '—'
-        g = games.setdefault(code, {'code': code, 'title': CATALOG.get(code, {}).get('title', ''), 'attempts': 0,
+        g = games.setdefault(code, {'code': code, 'tag': tag_for(code), 'title': CATALOG.get(code, {}).get('title', ''), 'attempts': 0,
                                     'succeeded': 0, 'failed': 0, 'mistakes': 0, 'hints': 0, 'completed': 0, 'last': d.get('occurred_at')})
         kind = d.get('event_type')
         g['attempts'] += kind == 'attempt_started'
@@ -276,13 +283,24 @@ def play_history(player, install_ids, limit=60):
     events = []
     for d in docs[:limit]:
         details = d.get('details') or {}
-        events.append({'at': d.get('occurred_at'), 'code': d.get('minigame_id') or '—',
+        events.append({'at': d.get('occurred_at'), 'code': d.get('minigame_id') or '—', 'tag': tag_for(d.get('minigame_id') or '—'),
                        'title': CATALOG.get(d.get('minigame_id'), {}).get('title', ''),
                        'kind': d.get('event_type', ''), 'label': EVENT_LABELS.get(d.get('event_type'), d.get('event_type', '')),
                        'operation': details.get('operation', ''), 'reason': details.get('failure_reason', ''),
                        'build': d.get('build_version', '')})
     return {'available': True, 'events': events, 'games': sorted(games.values(), key=lambda g: str(g['last'] or ''), reverse=True),
             'total': len(docs), 'last': docs[0].get('occurred_at') if docs else None}
+
+
+# 미니게임 썸네일: game/textures/stages/<코드>/bg_game.png를 320x180으로 줄인 static/img/minigames/<코드>.jpg.
+# DS09·DS10은 게임에서처럼 ST06·ST09 배경을 쓴다. 이미지가 없는 게임은 분야별 이모지로 대신한다.
+AREA_EMOJI = {'structures': '🧱', 'algorithms': '🧭', 'sql': '🗄️', 'data': '📊'}
+
+
+def _game_visual(code, area):
+    from django.contrib.staticfiles import finders
+    path = f'img/minigames/{code}.jpg'
+    return {'thumb': path if finders.find(path) else None, 'emoji': AREA_EMOJI.get(area, '🎮')}
 
 
 @require_GET
@@ -295,7 +313,8 @@ def member_detail_page(request, player_id):
     play = play_history(account.player, history.values_list('install_id', flat=True).distinct())
     areas = []
     for key, label in AREAS:
-        items = [{'code': code, **g, 'stars': progress['games'].get(code)} for code, g in CATALOG.items() if g['area'] == key]
+        items = [{'code': code, **g, 'stars': progress['games'].get(code), **_game_visual(code, key)}
+                 for code, g in CATALOG.items() if g['area'] == key]
         areas.append({'key': key, 'label': label, 'games': items, 'done': sum(1 for i in items if i['stars'])})
     return render(request, 'telemetry/member_detail.html', {
         'account': account, 'player': account.player, 'history': history[:50], 'areas': areas,

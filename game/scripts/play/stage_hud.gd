@@ -295,7 +295,11 @@ func _build_dialogue(root: Control) -> void:
 	skip.position = Vector2(1130, 660)
 	dlg.add_child(skip)
 
-func start_dialogue(speaker: String, portrait: Texture2D, pages: Array) -> void:
+var _close_label := "시작하기"
+
+## close_label: 마지막 쪽의 안내 문구 (기본 "시작하기", 게임 중 알림창은 "계속하기")
+func start_dialogue(speaker: String, portrait: Texture2D, pages: Array, close_label := "시작하기") -> void:
+	_close_label = close_label
 	dlg_name.text = speaker
 	dlg_portrait.texture = portrait
 	_pages = pages
@@ -309,7 +313,7 @@ func _show_page() -> void:
 	dlg_text.text = _pages[_page]
 	dlg_text.visible_ratio = 0.0
 	dlg_page.text = "%d / %d" % [_page + 1, _pages.size()]
-	dlg_more.text = "▼ E / Space 다음" if _page < _pages.size() - 1 else "▶ E / Space 시작하기"
+	dlg_more.text = "▼ E / Space 다음" if _page < _pages.size() - 1 else "▶ E / Space " + _close_label
 	if _type_tween:
 		_type_tween.kill()
 	_type_tween = create_tween()
@@ -319,6 +323,7 @@ func dialogue_open() -> bool:
 	return dlg.visible
 
 func dialogue_advance() -> void:
+	Sfx.play("talk")
 	if dlg_text.visible_ratio < 1.0:
 		if _type_tween:
 			_type_tween.kill()
@@ -431,3 +436,58 @@ func toast(t: String, col := Color.WHITE, dur := 2.6) -> void:
 	_toast_tween = create_tween()
 	_toast_tween.tween_interval(dur)
 	_toast_tween.tween_property(toast_panel, "modulate:a", 0.0, 0.4)
+
+## 다음 행동 안내(HintArrow)를 말풍선으로 바꾼다. 노란 글씨가 배경과 겹쳐 읽기 어려웠던 문제 대응.
+## hint 아래의 화살표(Arrow)는 말풍선 꼬리로 쓰고, Label 은 흰 말풍선 안으로 옮긴다.
+## 꼬리와 말풍선은 "Bob" 노드 아래에 두고 이 노드를 돌려준다. 위아래로 흔드는 Tween 은 Bob 에 걸어야 한다.
+## (hint 자체를 흔들면 Tween 이 hint.position.y 를 계속 덮어써서, 스테이지가 정한 안내 위치가 무시된다)
+static func make_speech_bubble(hint: Node2D, label: Label) -> Node2D:
+	if hint == null or label == null:
+		return hint
+	if hint.has_node("Bob"):
+		return hint.get_node("Bob")
+	var bob := Node2D.new()
+	bob.name = "Bob"
+	hint.add_child(bob)
+	var panel := PanelContainer.new()
+	panel.name = "SpeechBubble"
+	panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var sb := StyleBoxFlat.new()
+	sb.bg_color = Color("fffaf0")
+	sb.border_color = INK
+	sb.set_border_width_all(3)
+	sb.set_corner_radius_all(14)
+	sb.content_margin_left = 16
+	sb.content_margin_right = 16
+	sb.content_margin_top = 6
+	sb.content_margin_bottom = 8
+	sb.shadow_color = Color(0, 0, 0, 0.35)
+	sb.shadow_size = 4
+	sb.shadow_offset = Vector2(0, 3)
+	panel.add_theme_stylebox_override("panel", sb)
+	bob.add_child(panel)
+	label.reparent(panel, false)
+	var ls := LabelSettings.new()
+	ls.font_size = 21
+	ls.font_color = INK
+	label.label_settings = ls
+	label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	label.autowrap_mode = TextServer.AUTOWRAP_OFF
+	var arrow := hint.get_node_or_null("Arrow") as Polygon2D
+	if arrow != null:
+		arrow.reparent(bob, false)   # 말풍선 다음에 두어 꼬리가 테두리 위에 그려지게 한다
+		arrow.color = sb.bg_color
+		arrow.polygon = PackedVector2Array([Vector2(-13, -26), Vector2(13, -26), Vector2(0, -2)])
+		var edge := Line2D.new()
+		edge.width = 3.0
+		edge.default_color = INK
+		edge.joint_mode = Line2D.LINE_JOINT_ROUND
+		edge.points = PackedVector2Array([Vector2(-12, -23.5), Vector2(0, -1), Vector2(12, -23.5)])
+		arrow.add_child(edge)
+	var place := func() -> void:
+		panel.reset_size()
+		panel.position = Vector2(-panel.size.x / 2.0, -24.0 - panel.size.y)
+	label.minimum_size_changed.connect(place)
+	place.call()
+	return bob

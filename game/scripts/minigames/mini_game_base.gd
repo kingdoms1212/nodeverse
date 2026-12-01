@@ -68,6 +68,10 @@ static func record_clear(id: String, star_count: int) -> void:
 			var sd: Dictionary = auth_cls.get_user_progress(last_u)
 			sd["minigame_cleared"] = cleared.duplicate(true)
 			auth_cls.save_user_progress(last_u, sd)
+			# 별을 딴 즉시 서버에도 저장한다. 미니게임 화면에서 바로 게임을 꺼도 다음 로그인 때 별이 남는다.
+			var nm = (Engine.get_main_loop() as SceneTree).root.get_node_or_null("NetworkManager")
+			if nm and nm.has_method("sync_cloud_save"):
+				nm.call("sync_cloud_save", last_u, sd)
 
 var stage_id := "ST00"
 var stage_title := ""
@@ -77,6 +81,7 @@ var level_count := 1
 var moves := 0
 var mistakes := 0
 var level_done := false
+var _task_started := false
 var all_done := false
 var font: Font
 var bg: Texture2D
@@ -108,6 +113,7 @@ func controls_text() -> String: return "클릭 선택 · Z 되돌리기 · R 초
 
 # ---------- 수명 주기 ----------
 func _ready() -> void:
+	get_tree().root.content_scale_aspect = Window.CONTENT_SCALE_ASPECT_KEEP   # 화면 비율이 16:9 가 아니어도 2D 게임 화면을 가운데에 맞춘다
 	font = ThemeDB.fallback_font
 	var p := "res://textures/stages/%s/bg_pixel.png" % stage_id
 	if ResourceLoader.exists(p):
@@ -115,7 +121,8 @@ func _ready() -> void:
 	texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
 	start_level(0)
 
-func start_level(n: int) -> void:
+## new_attempt=false: 같은 레벨을 아무 조작 없이 다시 시작할 때는 열린 attempt를 그대로 이어 쓴다.
+func start_level(n: int, new_attempt := true) -> void:
 	level = n
 	moves = 0
 	mistakes = 0
@@ -131,9 +138,30 @@ func start_level(n: int) -> void:
 	# Telemetry: Task and Attempt Start
 	var nm = get_node_or_null("/root/NetworkManager")
 	if nm:
-		if n == 0:
+		# 문제 실행(run)은 미니게임에 들어올 때 한 번만 연다. 1레벨에서 R을 눌러도 같은 run 안의 재시도로 남는다.
+		if not _task_started:
+			_task_started = true
 			nm.call("start_task", stage_id, {"title": stage_title, "goal": goal, "total_levels": level_count})
-		nm.call("start_attempt", stage_id, n + 1, {"goal": goal})
+		if new_attempt:
+			nm.call("start_attempt", stage_id, n + 1, {"goal": goal})
+
+## 같은 레벨 다시 시작(R·다시 버튼·목숨 소진). 진행 중이던 attempt는 실패(reason)로 닫고 새 attempt를 연다.
+## 아무 조작도 없었다면 attempt를 새로 만들지 않는다(재시도로 세지 않음).
+## 게임을 완료한 뒤(problem_completed 전송 후)의 다시 하기는 닫힌 실행에 아무것도 보내지 않고,
+## 레벨 1부터 새 실행(start_task)으로 시작한다. 서버는 이전 완료가 있는 이 실행을 '다시 하기'로 센다.
+func restart_level(reason := "reset") -> void:
+	if all_done:
+		all_done = false
+		_task_started = false
+		time = 0.0
+		start_level(0)
+		return
+	var touched := moves > 0 or mistakes > 0
+	if not level_done and touched:
+		var nm = get_node_or_null("/root/NetworkManager")
+		if nm:
+			nm.call("complete_attempt", stage_id, false, reason, {"level": level + 1, "moves": moves, "mistakes": mistakes})
+	start_level(level, level_done or touched)
 
 func _process(delta: float) -> void:
 	time += delta
@@ -167,6 +195,7 @@ func say(t: String, c := C_WHITE, dur := 2.6) -> void:
 
 func wrong(t: String, key = null) -> void:
 	mistakes += 1
+	Sfx.play("wrong")
 	say("✗ " + t, C_RED, 3.2)
 	if key != null:
 		_flash[key] = 0.6
@@ -175,6 +204,7 @@ func wrong(t: String, key = null) -> void:
 		nm.call("record_operation", "wrong_move", false, t, {}, {}, {"mistakes": mistakes, "moves": moves, "stage": stage_id})
 
 func good(t: String, key = null) -> void:
+	Sfx.play("correct")
 	say("✓ " + t, C_GREEN)
 	if key != null:
 		_flash[key] = 0.5
@@ -190,6 +220,7 @@ func stars() -> int:
 
 func win(t: String) -> void:
 	level_done = true
+	Sfx.play("clear")
 	say("★ " + t, C_GOLD, 6.0)
 	var nm = get_node_or_null("/root/NetworkManager")
 	if nm:
@@ -234,7 +265,7 @@ func _unhandled_input(ev: InputEvent) -> void:
 			KEY_ESCAPE:
 				get_tree().change_scene_to_file("res://scenes/Main.tscn")
 			KEY_R:
-				start_level(level)
+				restart_level()
 			KEY_Z:
 				undo()
 			KEY_N, KEY_ENTER, KEY_KP_ENTER:
@@ -245,12 +276,13 @@ func _unhandled_input(ev: InputEvent) -> void:
 					on_key(ev)
 
 func _click(id) -> void:
+	Sfx.play("click")
 	match str(id):
 		"__next": next_level()
-		"__retry": start_level(level)
+		"__retry": restart_level()
 		"__menu": get_tree().change_scene_to_file("res://scenes/Main.tscn")
 		"__undo": undo()
-		"__reset": start_level(level)
+		"__reset": restart_level()
 		_: on_button(id)
 
 # ---------- 그리기 ----------
@@ -306,12 +338,13 @@ func _draw_tutorial() -> void:
 	text_c("아무 키나 누르거나 클릭하면 시작 · 게임 중 H 로 다시 보기", Vector2(640, r.end.y - 22), 17, C_PANEL_DARK)
 
 func _draw_hud() -> void:
-	# 제목
-	var tw := text_w(stage_title, 24) + text_w(stage_id, 20) + 70
+	# 제목 (태그는 메뉴 카드와 같은 분류 태그: DS-01, CH-02 ...)
+	var tag: String = preload("res://scripts/learning_catalog.gd").display_tag(stage_id, scene_file_path)
+	var tw := text_w(stage_title, 24) + text_w(tag, 20) + 70
 	pbox(Rect2(16, 12, tw, 52), C_PANEL_DARK, C_INK)
-	pbox(Rect2(24, 20, text_w(stage_id, 20) + 24, 36), C_BLUE, C_INK)
-	text(stage_id, Vector2(36, 46), 20, C_WHITE)
-	text(stage_title, Vector2(text_w(stage_id, 20) + 62, 48), 24, C_WHITE)
+	pbox(Rect2(24, 20, text_w(tag, 20) + 24, 36), C_BLUE, C_INK)
+	text(tag, Vector2(36, 46), 20, C_WHITE)
+	text(stage_title, Vector2(text_w(tag, 20) + 62, 48), 24, C_WHITE)
 	# 목표
 	var gx := tw + 32
 	var gw: float = min(text_w("목표: " + goal, 20) + 40, 1000 - gx)
@@ -382,7 +415,10 @@ func button(r: Rect2, label: String, id, enabled := true, size := 18, col := C_B
 	var off := Vector2(0, 0)
 	pbox(Rect2(r.position + Vector2(0, PX), r.size), C_INK, C_INK, false)
 	pbox(Rect2(r.position + off, r.size), fill, C_INK)
-	text_c(label, r.position + off + Vector2(r.size.x / 2, r.size.y / 2 + size * 0.36), size, C_WHITE if enabled else Color(0.85, 0.85, 0.85))
+	var fit_s := size
+	while fit_s > 10 and text_w(label, fit_s) > r.size.x - 14.0:
+		fit_s -= 1
+	text_c(label, r.position + off + Vector2(r.size.x / 2, r.size.y / 2 + fit_s * 0.36), fit_s, C_WHITE if enabled else Color(0.85, 0.85, 0.85))
 	_buttons.append([r, id, enabled])
 	return hover
 
@@ -473,15 +509,26 @@ func robot(p: Vector2, carrying := "") -> void:
 		crate(Rect2(p.x - 26, o.y - 52, 52, 48), carrying)
 
 func text(t: String, pos: Vector2, size: int, c: Color, max_w := -1.0) -> void:
-	draw_string_outline(font, pos, t, HORIZONTAL_ALIGNMENT_LEFT, max_w, size, 4, Color(C_INK, c.a * 0.55) if c.v > 0.5 else Color(0, 0, 0, 0))
-	draw_string(font, pos, t, HORIZONTAL_ALIGNMENT_LEFT, max_w, size, c)
+	var fit_s := size
+	if max_w > 0.0:
+		while fit_s > 10 and text_w(t, fit_s) > max_w:
+			fit_s -= 1
+	draw_string_outline(font, pos, t, HORIZONTAL_ALIGNMENT_LEFT, max_w, fit_s, 4, Color(C_INK, c.a * 0.55) if c.v > 0.5 else Color(0, 0, 0, 0))
+	draw_string(font, pos, t, HORIZONTAL_ALIGNMENT_LEFT, max_w, fit_s, c)
 
-func text_c(t: String, pos: Vector2, size: int, c: Color) -> void:
-	text(t, Vector2(pos.x - text_w(t, size) / 2, pos.y), size, c)
+func text_c(t: String, pos: Vector2, size: int, c: Color, max_w := -1.0) -> void:
+	var fit_s := size
+	if max_w > 0.0:
+		while fit_s > 10 and text_w(t, fit_s) > max_w:
+			fit_s -= 1
+	text(t, Vector2(pos.x - text_w(t, fit_s) / 2, pos.y), fit_s, c)
 
 func text_w(t: String, size: int) -> float:
 	return font.get_string_size(t, HORIZONTAL_ALIGNMENT_LEFT, -1, size).x
 
 func label_box(r: Rect2, t: String, fill := C_PANEL, tc := C_INK, size := 18) -> void:
 	pbox(r, fill, C_INK, false)
-	text_c(t, r.position + Vector2(r.size.x / 2, r.size.y / 2 + size * 0.36), size, tc)
+	var fit_s := size
+	while fit_s > 10 and text_w(t, fit_s) > r.size.x - 14.0:
+		fit_s -= 1
+	text_c(t, r.position + Vector2(r.size.x / 2, r.size.y / 2 + fit_s * 0.36), fit_s, tc)

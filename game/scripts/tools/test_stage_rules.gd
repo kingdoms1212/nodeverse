@@ -77,6 +77,21 @@ func test_st01() -> void:
 	s._tray()
 	s._slot(1)
 	check(s.mistakes == 1 and s.hand != null, "ST01 가득 찬 배열 삽입 거부")
+	# 사용자 신고 재현 (레벨 6): 35 삭제 → 28, 21, 14 를 뒤로 → 14 를 다시 1번으로 → 9 를 2번에 넣기
+	s.start_level(5)
+	s.hud.dialogue_skip()
+	s._slot(4)
+	s._bin()
+	for j in [3, 2, 1]:
+		s._slot(j)
+		s._slot(j + 1)
+	s._slot(2)
+	s._slot(1)
+	s._tray()
+	s._slot(2)
+	check(s.mistakes == 1 and s.hand != null and s.slots[2] == null, "ST01 새 상자는 목표 인덱스(1)가 아니면 거부")
+	s._slot(1)
+	check(s.mistakes == 2 and s.hand != null, "ST01 목표 칸이 차 있으면 거부")
 	for lv in s.LEVELS.size():
 		s.start_level(lv)
 		s.hud.dialogue_skip()
@@ -111,6 +126,33 @@ func test_st03() -> void:
 	act("tower")
 	act("desk")
 	check(s.stack == ["A", "B"], "ST03 Peek 후 스택 유지")
+	# 복구 작업대는 앞쪽 발판 하나로 쓰고, 괄호 판정은 작업대 앞 세 발판(올바름 0 / 불일치 1 / 괄호 남음 2)으로 한다
+	check(s.spot("output").enabled and not s.spot("judge", 0).enabled, "ST03 상자 레벨: 작업대만 켜짐")
+	level(3)   # ([]{})
+	check(not s.spot("output").enabled and s.spot("intake").enabled and not s.spot("lever").enabled and s.spot("judge", 1).enabled, "ST03 괄호 레벨: 레일 + 판정 발판 (레버 없음)")
+	act("judge", 0)
+	check(s.mistakes == 1 and not s.done, "ST03 다 읽기 전 올바름 선언 거부")
+	play_hints()
+	check(s.done, "ST03 올바름 발판으로 완료")
+	level(4)   # {[(])}
+	for i in 3:
+		act("intake")
+		act("tower")
+	act("intake")   # ']' 를 든다. 맨 위는 '('
+	act("judge", 2)
+	check(not s.done and s.mistakes == 1, "ST03 읽는 중 괄호 남음 선언 거부")
+	act("tower")
+	check(not s.done and s.mistakes == 2 and s.stack.size() == 3, "ST03 짝 안 맞는 닫는 괄호는 탑에 못 넣음")
+	act("judge", 1)
+	check(s.done, "ST03 불일치 발판으로 완료")
+	level(5)   # (()
+	for i in 3:
+		act("intake")
+		act("tower")
+	act("judge", 0)
+	check(not s.done and s.mistakes == 1, "ST03 괄호가 남았는데 올바름 선언 거부")
+	act("judge", 2)
+	check(s.done, "ST03 괄호 남음 발판으로 완료")
 	s.free()
 	print("ST03 ok")
 
