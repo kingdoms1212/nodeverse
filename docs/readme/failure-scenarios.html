@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="ko"><head><meta charset="utf-8">
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{width:1600px;word-break:keep-all;background:#fff;font-family:Pretendard,"Malgun Gothic","맑은 고딕",sans-serif;color:#1e293b;padding:56px 64px 44px}
+h1{font-size:44px;font-weight:800;letter-spacing:-1px}
+.sub{font-size:22px;color:#64748b;margin-top:10px}
+table{width:100%;border-collapse:separate;border-spacing:0 10px;margin-top:28px}
+th{font-size:22px;font-weight:800;text-align:left;padding:14px 22px;color:#fff}
+th.s{background:#334155;border-radius:12px 0 0 12px;width:360px}
+th.b{background:#dc2626}
+th.a{background:#16a34a;border-radius:0 12px 12px 0}
+th.ar{background:#475569;width:56px;padding:0}
+td{font-size:21px;padding:16px 22px;vertical-align:middle;line-height:1.4}
+td.s{background:#f1f5f9;font-weight:800;border-radius:12px 0 0 12px}
+td.s .n{display:inline-block;width:34px;height:34px;border-radius:50%;background:#334155;color:#fff;text-align:center;line-height:34px;font-size:18px;margin-right:10px}
+td.b{background:#fef2f2;color:#7f1d1d;border-left:6px solid #dc2626}
+td.ar{background:#f8fafc;text-align:center;font-size:30px;color:#94a3b8;padding:0;font-weight:800}
+td.a{background:#f0fdf4;color:#14532d;border-left:6px solid #16a34a;border-radius:0 12px 12px 0;font-weight:600}
+td.b::before{content:"✕  ";color:#dc2626;font-weight:800}
+td.a::before{content:"✓  ";color:#16a34a;font-weight:800}
+b.k{font-weight:800;background:#bbf7d0;padding:0 6px;border-radius:5px}
+b.r{font-weight:800;background:#fecaca;padding:0 6px;border-radius:5px}
+.foot{font-size:18px;color:#64748b;margin-top:18px}
+</style></head><body>
+<h1>장애가 나도 기록은 이어집니다</h1>
+<div class="sub">같은 장애 상황에서 처음 구조는 어떻게 무너졌고, 지금 구조는 어떻게 버티는지 비교했습니다</div>
+<table>
+<tr><th class="s">장애 상황</th><th class="b">처음 구조 (보완 전)</th><th class="ar"></th><th class="a">현재 구조 (1~8차 보완 후)</th></tr>
+<tr><td class="s"><span class="n">1</span>MongoDB 30~130초 정지</td><td class="b">rt_* 쓰기 실패 → 쿼리 실패 → <b class="r">앱 전체 재시작</b></td><td class="ar">→</td><td class="a">수집 202 유지, 실패한 Gold 창만 자동 재게시, <b class="k">재시작 0회</b></td></tr>
+<tr><td class="s"><span class="n">2</span>Spark 쿼리 하나 실패</td><td class="b"><b class="r">Bronze 수집까지 전체 정지</b></td><td class="ar">→</td><td class="a"><b class="k">그 쿼리만</b> 체크포인트에서 재시작</td></tr>
+<tr><td class="s"><span class="n">3</span>Kafka 브로커 1대 정지</td><td class="b">포트·JVM CLI로만 확인 (응답 없는 브로커를 놓침)</td><td class="ar">→</td><td class="a">해당 브로커만 <b class="k">3초 안</b> 이상 표시, 수집 준비 유지</td></tr>
+<tr><td class="s"><span class="n">4</span>같은 이벤트 재전송</td><td class="b">Silver 중복 제거만, 단계별 검증 기록 없음</td><td class="ar">→</td><td class="a">Bronze 이력 보존 · <b class="k">Silver 1행</b> · Gold 값 불변 확인</td></tr>
+<tr><td class="s"><span class="n">5</span>며칠 늦게 도착한 기록</td><td class="b">경고·버전 보급률 왜곡, MERGE 범위 확대</td><td class="ar">→</td><td class="a">총계에 포함하되 따로 표시, 경고에서 제외, MERGE 분리</td></tr>
+<tr><td class="s"><span class="n">6</span>원격 적재 대기·재시도</td><td class="b">기한 없이 무한 재시도 <b class="r">CPU 143%</b></td><td class="ar">→</td><td class="a">기한 후 보류(parked) → <b class="k">자동 재개</b>, 재처리 예산</td></tr>
+<tr><td class="s"><span class="n">7</span>유입 초당 200건</td><td class="b">초당 <b class="r">57.0건</b>, 평균 대기 <b class="r">48.8초</b> <br>(초기 구조는 17~24건)</td><td class="ar">→</td><td class="a">초당 <b class="k">193.6건</b>(작업자만 219건), 평균 대기 <b class="k">2.9초</b></td></tr>
+<tr><td class="s"><span class="n">8</span>운영자 보류 ↔ 작업자 선점</td><td class="b">보류한 기록이 <b class="r">처리돼 버림</b></td><td class="ar">→</td><td class="a">선점 토큰으로 <b class="k">보류가 이김</b>, 늦은 결과 무시</td></tr>
+<tr><td class="s"><span class="n">9</span>원격 DB 교체·복원</td><td class="b">원본 없이 <b class="r">완료 처리 가능</b></td><td class="ar">→</td><td class="a">시도마다 원본 확인, 이전 기록이 없으면 <b class="k">blocked</b>로 멈춤</td></tr>
+</table>
+<div class="foot">로컬 스택(Windows 11 ARM64 · WSL2 Docker)에서 장애를 직접 재현하고 회귀 시험으로 확인한 결과입니다. 7번은 같은 조건(초당 200건 유입)에서 8차 보완 직전과 비교한 값입니다.</div>
+</body></html>
