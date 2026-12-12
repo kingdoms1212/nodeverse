@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="ko"><head><meta charset="utf-8"><title>NODEVERSE 파트별 구현 지시서</title>
+<style>body{font-family:sans-serif;max-width:900px;margin:2rem auto;padding:0 1rem;line-height:1.6}table{border-collapse:collapse}td,th{border:1px solid #ccc;padding:4px 8px}pre{background:#f5f5f5;padding:8px;overflow:auto}</style></head><body>
+<h1 id="nodeverse-게임-파트-구현-지시서">NODEVERSE 게임 파트 구현 지시서</h1>
+<p><time data-atom="date" datetime="2026-11-16">2026-11-16</time></p>
+<p>게임 파트는 <time data-atom="date" datetime="2026-11-20">2026-11-20</time>까지 게임이 공통 이벤트 스키마 v2로 끊김 없이 보내고, Windows EXE가 스스로 업데이트를 확인하는 상태를 만듭니다. itch.io 배포는 마무리 단계에서 합니다. 파이프라인·서버 파트 지시서와 같은 공통 계약을 씁니다.</p>
+<h2 id="일정과-의존-순서">일정과 의존 순서</h2>
+<p>11.16 오전에 세 파트가 아래 공통 계약을 확정하고, 이후에는 각자 병행합니다. 서버는 Gold 데이터가 나오기 전에 목업 데이터로 화면을 먼저 만듭니다.</p>
+<table><thead><tr><th>날짜</th><th>게임</th><th>파이프라인</th><th>서버</th></tr></thead><tbody><tr><td>11.16 (월) 오전</td><td>공통 계약 확정</td><td>공통 계약 확정</td><td>공통 계약 확정</td></tr><tr><td>11.16–17</td><td>이벤트 v2 송신, 보안 조치</td><td>토픽 재구성, Delta Bronze</td><td>주제 24종 매핑, 목업 데이터로 실시간 화면</td></tr><tr><td>11.18 (수)</td><td>디스크 큐, 종료 마커</td><td>Silver MERGE</td><td>실시간 지표 API</td></tr><tr><td>11.19 (목)</td><td>Windows EXE 빌드, 업데이트 확인·리소스 팩</td><td>Gold 윈도 집계, MongoDB 동기화</td><td>수집 경로 정리, 업데이트 매니페스트 API</td></tr><tr><td>11.20 (금)</td><td>외부 PC 종단 시험(ZIP 전달), 업데이트 시험</td><td>강제 종료 시연, 부하 시험</td><td>실데이터로 화면 확인</td></tr><tr><td>11.23 (월)</td><td>통합 완료</td><td>통합 완료</td><td>통합 완료</td></tr><tr><td>마무리 단계 (11.24 이후)</td><td>itch.io 배포</td><td>시연 리허설</td><td>포털·매니페스트를 itch.io 링크로 교체</td></tr></tbody></table>
+<p>최종 발표는 12.1(화)입니다. 계약을 바꾸어야 하면 세 문서의 공통 계약을 함께 고칩니다.</p>
+<h2 id="공통-계약">공통 계약</h2>
+<p>세 파트가 같은 내용을 가진 절입니다. 게임은 이 형식으로 보내고, 파이프라인은 이 형식으로 쌓고, 서버는 이 형식으로 읽습니다.</p>
+<h3 id="학습-이벤트-스키마-v2">학습 이벤트 스키마 v2</h3>
+<pre><code class="language-json">{
+  &quot;schema_version&quot;: 2,
+  &quot;event_id&quot;: &quot;6f1c9a3e-6c1b-4b7e-9d0a-2f4c8e1b7a55&quot;,
+  &quot;player_id&quot;: &quot;설치 ID (NODEVERSE_PLAYER_ID)&quot;,
+  &quot;session_id&quot;: &quot;uuid4&quot;,
+  &quot;run_id&quot;: &quot;uuid4&quot;,
+  &quot;attempt_id&quot;: &quot;uuid4&quot;,
+  &quot;minigame_id&quot;: &quot;ST04&quot;,
+  &quot;category&quot;: &quot;DS&quot;,
+  &quot;build_version&quot;: &quot;0.3.0&quot;,
+  &quot;content_version&quot;: &quot;content-2026.11.19&quot;,
+  &quot;event_type&quot;: &quot;operation_failed&quot;,
+  &quot;occurred_at&quot;: &quot;2026-11-18T03:40:12.345Z&quot;,
+  &quot;sequence&quot;: 17,
+  &quot;details&quot;: {&quot;operation&quot;: &quot;push&quot;, &quot;failure_reason&quot;: &quot;queue_full&quot;, &quot;level&quot;: 2, &quot;moves&quot;: 14, &quot;mistakes&quot;: 1}
+}</code></pre>
+<table><thead><tr><th>필드</th><th>규칙</th></tr></thead><tbody><tr><td><code>event_type</code></td><td><code>problem_started</code>, <code>attempt_started</code>, <code>operation_succeeded</code>, <code>operation_failed</code>, <code>hint_used</code>, <code>attempt_succeeded</code>, <code>attempt_failed</code>, <code>problem_completed</code> 중 하나</td></tr><tr><td><code>minigame_id</code></td><td><code>scripts/learning_catalog.gd</code>의 실행 ID 24종 (ST01, DS09, ALG01, SQL01, DATA01 등)</td></tr><tr><td><code>category</code></td><td><code>DS</code>, <code>ALGO</code>, <code>SQL</code>, <code>DATA</code></td></tr><tr><td><code>details</code></td><td>평평한 객체, 2KB 이하. 허용 키: <code>operation</code>, <code>failure_reason</code>, <code>level</code>, <code>moves</code>, <code>mistakes</code>, <code>stars</code>, <code>hint_id</code>, <code>state_before</code>, <code>state_after</code>. 그 외 키는 422</td></tr><tr><td><code>sequence</code></td><td>세션마다 1부터 1씩 증가</td></tr><tr><td><code>occurred_at</code></td><td>UTC ISO-8601, 밀리초 3자리 + Z. 5분 넘는 미래는 422, 6일보다 오래되면 422 + DLQ too_old</td></tr><tr><td>build_version · content_version</td><td>EXE 버전(application/config/version)과 적재된 리소스 팩 버전(팩이 없으면 base). 업데이트 전후 비교에 씀</td></tr><tr><td>재전송</td><td>같은 <code>event_id</code>와 같은 본문 그대로(503·응답 유실 때). 422는 재전송하지 않음. 같은 ID에 다른 내용이면 id_conflict로 격리</td></tr></tbody></table>
+<p>실행·종료 이벤트(<code>run_started</code>, <code>run_heartbeat</code>, <code>exit_*</code>)는 지금 런처 형식을 그대로 씁니다.</p>
+<p>수집 API는 <code>POST /v2/events</code>(단일 이벤트, 헤더 <code>X-API-Key</code>, 202 = Kafka 접수)입니다. 기존 <code>/v1/events</code>는 전환 기간 동안 실행 이벤트(run_*, exit_*)만 받습니다.</p>
+<h3 id="수집-규칙-1116-파이프라인-구현-반영">수집 규칙 (11.16 파이프라인 구현 반영)</h3>
+<p><code>POST /v2/events</code> 하나가 <code>event_type</code>으로 이벤트를 나눕니다.</p>
+<table><thead><tr><th>이벤트</th><th>event_type</th><th>토픽 (키)</th></tr></thead><tbody><tr><td>학습</td><td>8종</td><td><code>nv.learning.v2</code> (<code>session_id</code>)</td></tr><tr><td>업데이트</td><td>9종</td><td><code>nv.update.v1</code> (<code>player_id</code>)</td></tr><tr><td>실행·종료</td><td><code>run_*</code>, <code>exit_*</code></td><td><code>nv.runtime.v1</code> (<code>run_id</code>)</td></tr></tbody></table>
+<table><thead><tr><th>규칙</th><th>내용</th></tr></thead><tbody><tr><td>식별자</td><td><code>session_id</code>, <code>run_id</code>, <code>attempt_id</code>는 UUID(<code>attempt_id</code>는 선택). <code>player_id</code>는 설치 ID(런처가 넘기는 <code>NODEVERSE_PLAYER_ID</code>)이고 회원 UUID는 넣지 않음</td></tr><tr><td>시각</td><td><code>occurred_at</code>은 UTC 밀리초 3자리 + Z(예: <code>2026-11-18T03:40:12.345Z</code>). 5분 넘는 미래는 422</td></tr><tr><td>6일 기준선</td><td><code>occurred_at</code>이 6일보다 오래되면 422 + DLQ reason <code>too_old</code>. 게임·런처는 6일 넘은 대기 이벤트를 보내지 않고 버림. Silver 중복 판정 상태와 Kafka 보관이 7일이기 때문</td></tr><tr><td>카탈로그</td><td><code>minigame_id</code>와 <code>category</code>가 카탈로그와 일치해야 함. <code>build_version</code>은 <code>주.부.수</code></td></tr><tr><td>업데이트 필수 details</td><td><code>update_checked</code>→<code>result</code>, <code>update_prompted</code>→<code>kind</code>, <code>pack_download_failed</code>→<code>failure_reason</code>, <code>build_changed</code>→<code>from_version</code></td></tr><tr><td>재전송</td><td>422는 재전송하지 않음. 503·응답 유실은 같은 <code>event_id</code>·같은 본문으로 재전송</td></tr><tr><td>중복·충돌</td><td>같은 <code>event_id</code>·같은 내용은 한 번만 반영, 다른 내용은 <code>silver.quarantine</code>에 <code>id_conflict</code>로 격리. 수집 API가 <code>payload_hash</code>(받은 시각을 뻘 정렬 JSON의 SHA-256)를 붙임</td></tr><tr><td>DLQ 레코드</td><td><code>reason</code>, <code>errors</code>, <code>endpoint</code>, <code>received_at</code>, <code>raw</code>(4KB까지), <code>raw_truncated</code>. reason은 <code>invalid_json</code>, <code>unknown_event_type</code>, <code>schema_error</code>, <code>too_old</code>. 401·413은 DLQ에 남기지 않음</td></tr></tbody></table>
+<h3 id="kafka-토픽">Kafka 토픽</h3>
+<table><thead><tr><th>토픽</th><th>내용</th><th>키</th><th>파티션</th></tr></thead><tbody><tr><td><code>nv.learning.v2</code></td><td>학습 이벤트</td><td><code>session_id</code></td><td>6</td></tr><tr><td><code>nv.runtime.v1</code></td><td>실행·종료 이벤트</td><td><code>run_id</code></td><td>3</td></tr><tr><td><code>nv.bundle.v2</code></td><td>v2 관계 묶음</td><td><code>member_id</code></td><td>3</td></tr><tr><td><code>nv.dlq.v1</code></td><td>파싱 실패·스키마 오류</td><td>원본 키</td><td>3</td></tr><tr><td>nv.update.v1</td><td>업데이트 진행 이벤트</td><td>player_id</td><td>3</td></tr></tbody></table>
+<p>보관은 7일, 복제 계수는 3(min ISR 2, 브로커 3대)입니다. nv.bundle.v2는 예약만 해 두고 지금은 쓰지 않습니다.</p>
+<h3 id="delta-테이블-datadelta">Delta 테이블 (<code>/data/delta</code>)</h3>
+<table><thead><tr><th>테이블</th><th>내용</th><th>쓰기 방식</th></tr></thead><tbody><tr><td><code>bronze.game_events</code></td><td><code>value</code>, <code>topic</code>, <code>partition</code>, <code>offset</code>, <code>kafka_ts</code>, <code>ingest_date</code>(파티션)</td><td>Append</td></tr><tr><td><code>silver.learning_events</code></td><td>v2 필드 + <code>event_time</code>, <code>received_at</code>, <code>event_date</code>(파티션)</td><td><code>중복 제거 + Append</code></td></tr><tr><td><code>silver.quarantine</code></td><td>Kafka 위치, 사유, 원본</td><td>Append</td></tr><tr><td><code>gold.minigame_1m</code></td><td><code>window_start</code>, <code>window_end</code>, <code>minigame_id</code>, <code>category</code>, <code>attempts</code>, <code>successes</code>, <code>failures</code>, <code>hints</code>, <code>players</code>, <code>success_rate</code></td><td>(<code>window_start</code>, <code>minigame_id</code>) MERGE</td></tr><tr><td><code>gold.failure_alerts</code></td><td>5분 창(1분 간격)의 <code>attempts</code>, <code>failures</code>, <code>failure_rate</code>, <code>alert</code></td><td>(<code>window_start</code>, <code>minigame_id</code>) MERGE</td></tr><tr><td>silver.update_events</td><td>업데이트 이벤트 필드 + received_at, event_date(파티션)</td><td>중복 제거 + Append</td></tr><tr><td>gold.update_progress_5m</td><td>window_start, target_version, checks, prompted, accepted, dismissed, downloads_started, downloads_succeeded, downloads_failed, mounted, failure_rate, p50_duration_ms, top_failure_reason</td><td>(window_start, target_version) MERGE</td></tr><tr><td>gold.version_adoption</td><td>최근 24시간 설치 ID 기준 kind(build/content), version, installs, share. 1분마다 갱신</td><td>(kind, version) MERGE</td></tr></tbody></table>
+<p><code>event_time</code>은 <code>occurred_at</code>을 쓰되, <code>received_at</code>과 5분 넘게 차이 나면 <code>received_at</code>을 씁니다. 워터마크는 2분입니다. 경고 조건은 시도 20회 이상, 실패율 0.4 이상, 직전 30분 평균의 1.5배 이상입니다.</p>
+<h3 id="대시보드용-mongodb-컬렉션-nodeverselogs">대시보드용 MongoDB 컬렉션 (<code>nodeverse_logs</code>)</h3>
+<table><thead><tr><th>컬렉션</th><th><code>_id</code></th><th>내용</th></tr></thead><tbody><tr><td><code>rt_minigame_1m</code></td><td><code>{minigame_id}:{window_start}</code></td><td><code>gold.minigame_1m</code> 필드 + <code>updated_at</code></td></tr><tr><td><code>rt_alerts</code></td><td><code>{minigame_id}:{window_start}</code></td><td><code>gold.failure_alerts</code> 필드 + <code>updated_at</code></td></tr><tr><td><code>rt_summary</code></td><td><code>global</code></td><td><code>events_last_1m</code>, <code>active_sessions_5m</code>, <code>updated_at</code></td></tr><tr><td>rt_updates</td><td>{target_version}:{window_start}</td><td>gold.update_progress_5m 필드 + updated_at</td></tr><tr><td>rt_versions</td><td>{kind}:{version}</td><td>gold.version_adoption 필드 + updated_at</td></tr></tbody></table>
+<p>쓰는 쪽은 파이프라인 Spark뿐이고, 서버는 읽기만 합니다. 모두 <code>_id</code> 기준 upsert라 같은 배치를 다시 처리해도 값이 늘어나지 않습니다. rt_versions는 24시간 동안 보이지 않은 버전을 삭제합니다.</p>
+<h3 id="대시보드-반영-지연-제약사항">대시보드 반영 지연 (제약사항)</h3>
+<p>이벤트가 수집된 뒤 MongoDB <code>rt_*</code>에 반영되기까지 평시 약 10~18초 걸립니다. Bronze → Silver → Gold 세 단계가 각자 트리거 주기로 커밋하는 Delta 구조 때문이고, 오류가 아니라 설계상 제약입니다. 서버는 화면에 “실시간 값은 약 10~18초 늦게 반영됩니다”를 표기하고 각 값의 <code>updated_at</code>을 보여 줍니다. <code>rt_summary</code>는 10초, <code>rt_versions</code>는 60초마다 갱신됩니다.</p>
+<h3 id="게임-업데이트-매니페스트">게임 업데이트 매니페스트</h3>
+<p>서버가 <code>GET /api/game/manifest?channel=windows-stable</code>로 공개합니다(인증 없음, HTTPS, 60초 캐시). 게임은 시작할 때 한 번 읽습니다.</p>
+<pre><code class="language-json">{
+  &quot;channel&quot;: &quot;windows-stable&quot;,
+  &quot;latest_build&quot;: &quot;0.3.1&quot;,
+  &quot;min_build&quot;: &quot;0.3.0&quot;,
+  &quot;download_page&quot;: &quot;https://&lt;서버&gt;/download/&quot;,
+  &quot;notes&quot;: &quot;SQL 문제 4개 추가&quot;,
+  &quot;content&quot;: {
+    &quot;version&quot;: &quot;content-2026.11.19&quot;,
+    &quot;packs&quot;: [
+      {&quot;file&quot;: &quot;content-2026.11.19.pck&quot;,
+       &quot;url&quot;: &quot;https://&lt;서버&gt;/downloads/packs/content-2026.11.19.pck&quot;,
+       &quot;sha256&quot;: &quot;64자리 16진수&quot;, &quot;size&quot;: 1834201, &quot;min_build&quot;: &quot;0.3.0&quot;}
+    ]
+  }
+}</code></pre>
+<table><thead><tr><th>필드</th><th>규칙</th></tr></thead><tbody><tr><td><code>min_build</code></td><td>EXE가 이보다 낮으면 필수 업데이트. 시작 화면에서 다운로드 페이지를 안내하고, 계속하면 학습 이벤트는 보내지 않고 디스크 큐에만 둠(업데이트 이벤트는 보냄)</td></tr><tr><td><code>latest_build</code></td><td>EXE가 이보다 낮으면 선택 업데이트. 안내만 하고 그대로 플레이</td></tr><tr><td><code>download_page</code></td><td>새 EXE를 받는 곳. 지금은 포털 다운로드 페이지(ZIP), 마무리 단계에서 itch.io 페이지로 바꿈(게임 수정 없음)</td></tr><tr><td><code>content.packs[]</code></td><td>리소스 팩(.pck). <code>sha256</code>이 맞고 EXE가 팩의 <code>min_build</code> 이상일 때만 적용</td></tr><tr><td><code>content.version</code></td><td>적재된 팩 버전. 이벤트의 <code>content_version</code>에 그대로 기록</td></tr></tbody></table>
+<p>버전은 <code>주.부.수</code> 숫자 비교입니다. 업데이트는 두 갈래로 나눕니다. 코드가 바뀌면 새 EXE를 받고, 문제 데이터·레벨·이미지만 바뀌면 리소스 팩만 받습니다.</p>
+<h3 id="업데이트-진행-이벤트">업데이트 진행 이벤트</h3>
+<p>게임이 업데이트 단계마다 보내는 이벤트입니다. 같은 <code>POST /v2/events</code>로 보내고, 수집 API가 <code>event_type</code>을 보고 <code>nv.update.v1</code>로 나눕니다. 필수 업데이트 대상이라 학습 이벤트를 멈춘 상태에서도 이 이벤트는 보냅니다. 그래야 어느 설치가 어느 단계에서 멈췄는지 볼 수 있습니다.</p>
+<pre><code class="language-json">{
+  &quot;schema_version&quot;: 2,
+  &quot;event_id&quot;: &quot;uuid4&quot;,
+  &quot;player_id&quot;: &quot;설치 ID&quot;,
+  &quot;run_id&quot;: &quot;uuid4&quot;,
+  &quot;build_version&quot;: &quot;0.3.0&quot;,
+  &quot;content_version&quot;: &quot;content-2026.11.12&quot;,
+  &quot;event_type&quot;: &quot;pack_download_failed&quot;,
+  &quot;occurred_at&quot;: &quot;2026-11-20T02:10:05.120Z&quot;,
+  &quot;details&quot;: {&quot;target_version&quot;: &quot;content-2026.11.19&quot;, &quot;failure_reason&quot;: &quot;hash_mismatch&quot;, &quot;bytes&quot;: 1834201, &quot;duration_ms&quot;: 8120}
+}</code></pre>
+<table><thead><tr><th>event_type</th><th>보내는 시점</th></tr></thead><tbody><tr><td><code>update_checked</code></td><td>매니페스트 확인 후. <code>details.result</code> = up_to_date, optional, required, offline</td></tr><tr><td><code>update_prompted</code></td><td>업데이트 안내를 띄웠을 때. <code>details.kind</code> = required, optional</td></tr><tr><td><code>update_accepted</code> / <code>update_dismissed</code></td><td>다운로드 페이지를 열었을 때 / 닫거나 오프라인으로 계속할 때</td></tr><tr><td><code>pack_download_started</code></td><td>팩 내려받기 시작</td></tr><tr><td><code>pack_download_succeeded</code></td><td>해시 검증까지 성공. <code>bytes</code>, <code>duration_ms</code> 포함</td></tr><tr><td><code>pack_download_failed</code></td><td>실패. <code>failure_reason</code> = network, http_error, hash_mismatch, disk</td></tr><tr><td><code>pack_mounted</code></td><td>팩을 적재했을 때</td></tr><tr><td><code>build_changed</code></td><td>새 EXE로 처음 실행했을 때. <code>details.from_version</code>에 이전 빌드</td></tr></tbody></table>
+<p><code>details</code> 허용 키는 <code>target_version</code>, <code>result</code>, <code>kind</code>, <code>failure_reason</code>, <code>bytes</code>, <code>duration_ms</code>, <code>from_version</code>입니다. 업데이트 이벤트는 오프라인 동안 큐에 쌓였다가 늦게 도착할 수 있으므로 워터마크를 10분으로 둡니다. 보급률(<code>share</code>)은 최근 24시간에 이벤트를 보낸 설치 ID 중 해당 버전 비율입니다.</p>
+<h2 id="게임-파트-작업">게임 파트 작업</h2>
+<p>대상은 <code>nodeverse-game</code> 저장소 <code>main</code>입니다. 주로 고칠 파일은 <code>scripts/network_manager.gd</code>, <code>scripts/play/walk_stage.gd</code>, <code>export_presets.cfg</code>, <code>website/config.js</code>입니다. 미니게임마다 송신 코드를 고치지 않고 NetworkManager 한 곳에서 바꾸는 것이 원칙입니다.</p>
+<h3 id="g0-보안-조치-1116-즉시">G0. 보안 조치 (11.16, 즉시)</h3>
+<ul><li><p>공개 저장소의 <code>website/config.js</code>에 Groq 키가 들어 있습니다. Groq 콘솔에서 해당 키를 폐기하고 새로 발급합니다.</p></li><li><p><code>groqApiKey</code> 값을 빈 문자열로 바꾸고, 새 키는 저장소에 넣지 않습니다. AI 호출이 필요하면 서버 파트의 프록시를 씁니다.</p></li><li><p>완료 기준: <code>git grep -i groq</code> 결과에 키 값이 없음, 폐기한 키로 호출 시 401.</p></li></ul>
+<h3 id="g1-이벤트-v2-송신-111617-p0">G1. 이벤트 v2 송신 (11.16–17, P0)</h3>
+<p>수정 위치는 <code>network_manager.gd</code>의 <code>_create_event</code>와 <code>record_operation</code> 두 곳입니다.</p>
+<ul><li><p>모든 이벤트에 <code>schema_version: 2</code>, <code>minigame_id</code>, <code>category</code>, <code>build_version</code>, <code>details</code>를 넣습니다. <code>minigame_id</code>·<code>category</code>는 <code>current_task_id</code>로 <code>learning_catalog.GAMES</code>에서 찾고, <code>build_version</code>은 <code>ProjectSettings.get_setting(&quot;application/config/version&quot;)</code>을 씁니다.</p></li><li><p><code>record_operation</code>: 성공이면 <code>operation_succeeded</code>, 실패면 <code>operation_failed</code>로 보내고 기존 동작 이름(wrong_move, good_move, undo 등)은 <code>details.operation</code>에 담습니다. 동작 이름이 <code>hint</code>이면 <code>hint_used</code>로 보냅니다.</p></li><li><p><code>complete_task</code>는 <code>problem_completed</code>를 보냅니다. <code>walk_stage.win</code>이 <code>attempt_succeeded</code>를 두 번 보내던 문제가 여기서 해결됩니다.</p></li><li><p><code>details</code>는 공통 계약의 허용 키만, 2KB 이하로 보냅니다.</p></li><li><p>송신 주소를 <code>/v2/events</code>로 바꾸고, 배포 빌드는 HTTPS 주소를 씁니다.</p></li><li><p>완료 기준: 24개 미니게임에서 각 이벤트 종류가 한 번 이상 202로 수락되고, 422가 0건.</p></li></ul>
+<p><strong>형식 점검 (11.16 파이프라인 구현 반영)</strong> 수집 API가 아래를 어기면 422로 거부합니다.</p>
+<ul><li><p><code>session_id</code>·<code>run_id</code>·<code>attempt_id</code>는 UUID 문자열로 만듭니다. 지금 다른 형식의 ID를 쓰는 곳이 있으면 바꿉니다.</p></li><li><p><code>occurred_at</code>은 <code>Time.get_unix_time_from_system()</code>에서 밀리초 3자리까지 자른 UTC 문자열 + <code>Z</code>로 만듭니다(예: <code>2026-11-18T03:40:12.345Z</code>). PC 시계가 5분 넘게 빠르면 422가 나므로 이 거부는 로그에 남깁니다.</p></li><li><p><code>minigame_id</code>와 <code>category</code>는 같은 카탈로그 항목에서 같이 꺼냅니다. 따로 적으면 불일치로 422가 납니다.</p></li><li><p><code>build_version</code>은 <code>주.부.수</code>(예: <code>0.3.0</code>)만 씁니다.</p></li><li><p><code>player_id</code>는 <code>OS.get_environment(&quot;NODEVERSE_PLAYER_ID&quot;)</code> 값입니다. 로컬 계정이나 회원 UUID를 넣지 않습니다. 런처 없이 실행해 값이 없으면 <code>user://installation_id</code>에 UUID를 만들어 씁니다.</p></li><li><p>업데이트 이벤트는 공통 계약의 필수 details를 빠뜨리지 않습니다.</p></li></ul>
+<h3 id="g2-디스크-큐-1118">G2. 디스크 큐 (11.18)</h3>
+<ul><li><p>이벤트를 <code>user://telemetry/pending/&lt;event_id&gt;.json</code>에 한 건씩 저장한 뒤 보냅니다. 2xx를 받으면 파일을 지웁니다.</p></li><li><p>401·422는 재전송하지 않고 <code>user://telemetry/rejected/</code>로 옮깁니다.</p></li><li><p>네트워크 오류·5xx는 1초에서 60초까지 늘려 가며 재시도합니다. 게임 시작 시 남은 파일을 먼저 보냅니다. 최대 5,000건을 넘으면 오래된 것부터 rejected로 옮깁니다. 보내기 전에 occurred_at을 확인해 6일보다 오래된 파일은 보내지 않고 지웁니다(서버가 too_old로 거부하기 때문). 503이나 응답 유실은 같은 파일 내용 그대로 다시 보냅니다.</p></li><li><p>재전송해도 <code>event_id</code>는 바꾸지 않습니다. 서버가 같은 ID를 중복으로 처리합니다.</p></li><li><p>완료 기준: 네트워크를 끊고 플레이한 뒤 다시 연결하면 유실·중복 없이 전부 적재됨. occurred_at을 7일 전으로 바꾼 파일은 보내지 않고 사라짐.</p></li></ul>
+<h3 id="g3-정상-종료-마커-1118">G3. 정상 종료 마커 (11.18)</h3>
+<p>런처가 넘겨 주는 환경 변수에 맞춰, 창을 닫을 때 마커 파일에 run_id를 기록합니다.</p>
+<pre><code class="language-gdscript">func _notification(what):
+    if what == NOTIFICATION_WM_CLOSE_REQUEST:
+        var path := OS.get_environment(&quot;NODEVERSE_EXIT_MARKER&quot;)
+        var rid := OS.get_environment(&quot;NODEVERSE_RUN_ID&quot;)
+        if path != &quot;&quot; and rid != &quot;&quot;:
+            var f := FileAccess.open(path, FileAccess.WRITE)
+            f.store_string(rid)
+            f.close()</code></pre>
+<ul><li><p>종료 메뉴 버튼이 <code>get_tree().quit()</code>을 바로 부른다면 같은 기록을 그 앞에서도 합니다.</p></li><li><p>완료 기준: 창 닫기·메뉴 종료는 <code>exit_normal</code>, 작업 관리자 강제 종료는 <code>exit_unexpected_unknown</code>으로 분류됨.</p></li></ul>
+<h3 id="g4-windows-exe-빌드와-실행-시험-1119">G4. Windows EXE 빌드와 실행 시험 (11.19)</h3>
+<ul><li><p><code>export_presets.cfg</code>에 Windows Desktop 프리셋을 추가합니다(현재 Web만 있음). <code>application/config/version</code>을 <code>0.3.0</code>처럼 버전 번호로 관리합니다.</p></li><li><p><code>build/windows/</code>에 <code>NODEVERSE.exe</code>와 <code>launcher.exe</code>(파이프라인 파트가 PyInstaller로 제공)를 두고 ZIP으로 묶습니다. 이 단계에서는 ZIP을 팀원·외부 PC에 직접 전달해 시험합니다.</p></li><li><p>저장 데이터(<code>user://</code>, 런처의 <code>%LOCALAPPDATA%\NODEVERSE</code>)는 설치 폴더 밖에 있어야 합니다. 그래야 EXE를 교체해도 큐·팩·설치 ID가 유지됩니다.</p></li><li><p>코드 서명이 없으면 SmartScreen 경고가 뜹니다. 시험 안내문에 “추가 정보 → 실행”을 적습니다.</p></li><li><p>완료 기준: 외부 PC에서 ZIP을 풀고 <code>launcher.exe</code>로 실행하면 학습·실행 이벤트가 모두 적재됨.</p></li></ul>
+<h3 id="g5-게임-업데이트-111920-p0">G5. 게임 업데이트 (11.19–20, P0)</h3>
+<p>배포 채널과 상관없이 동작하도록 게임이 직접 업데이트를 확인합니다. 그래서 나중에 itch.io로 옮겨도 게임 코드는 바뀌지 않고 매니페스트의 <code>download_page</code>만 바뀝니다.</p>
+<table><thead><tr><th>구분</th><th>바뀌는 것</th><th>방법</th></tr></thead><tbody><tr><td>EXE 업데이트</td><td>GDScript, 엔진, 런처, 이벤트 형식</td><td>매니페스트로 버전 확인 후 다운로드 페이지 안내. itch 앱 사용자는 마무리 단계 이후 itch가 자동 갱신</td></tr><tr><td>리소스 팩</td><td>문제 데이터(JSON), 레벨 씬, 이미지·사운드</td><td>게임이 .pck를 내려받아 <code>user://packs/</code>에 두고 시작 때 적재</td></tr></tbody></table>
+<p>새 자동 로드 <code>scripts/update_manager.gd</code>를 NetworkManager보다 앞에 등록하고, 부트 화면에서 최대 5초 기다립니다.</p>
+<pre><code class="language-gdscript">const MANIFEST_URL := &quot;https://&lt;서버&gt;/api/game/manifest?channel=windows-stable&quot;
+const PACK_DIR := &quot;user://packs/&quot;
+
+func run() -&gt; void:
+    DirAccess.make_dir_recursive_absolute(PACK_DIR)
+    var m = await _fetch_json(MANIFEST_URL, 5.0)   # HTTPRequest.timeout = 5
+    if m == null:
+        _mount_installed(); return                 # 오프라인: 마지막으로 검증된 팩
+    var build := str(ProjectSettings.get_setting(&quot;application/config/version&quot;))
+    if _cmp(build, m.min_build) &lt; 0:
+        update_required.emit(m.download_page); return
+    if _cmp(build, m.latest_build) &lt; 0:
+        update_available.emit(m.download_page, m.notes)
+    for p in m.content.packs:
+        if _cmp(build, p.min_build) &gt;= 0:
+            await _ensure_pack(p)
+    _mount_installed()
+
+func _ensure_pack(p) -&gt; void:
+    var path: String = PACK_DIR + p.file
+    if FileAccess.file_exists(path) and FileAccess.get_sha256(path) == p.sha256:
+        _mark_installed(p); return
+    var req := HTTPRequest.new(); add_child(req)
+    req.download_file = path + &quot;.part&quot;
+    req.request(p.url)
+    var r = await req.request_completed            # [result, code, headers, body]
+    req.queue_free()
+    if r[1] == 200 and FileAccess.get_sha256(path + &quot;.part&quot;) == p.sha256:
+        DirAccess.rename_absolute(path + &quot;.part&quot;, path)
+        _mark_installed(p)
+    else:
+        DirAccess.remove_absolute(path + &quot;.part&quot;)  # 실패하면 이전 팩 유지
+
+func _mount_installed() -&gt; void:
+    for f in _read_installed():                    # user://packs/installed.json
+        ProjectSettings.load_resource_pack(PACK_DIR + f)</code></pre>
+<ul><li><p>팩 적재는 미니게임 씬을 불러오기 전, 부트 화면에서만 합니다. 이미 메모리에 올라간 리소스는 교체되지 않기 때문입니다.</p></li><li><p><code>load_resource_pack</code>은 같은 경로의 파일을 덮어씁니다. 팩에는 <code>res://content/</code> 아래 파일만 넣고 GDScript는 넣지 않습니다. 코드 변경은 EXE 업데이트로만 합니다.</p></li><li><p>검증은 HTTPS 매니페스트의 <code>sha256</code>으로 합니다. 다운로드가 끊기거나 해시가 틀리면 <code>.part</code>를 지우고 이전 팩으로 실행합니다. 직전 팩 1개는 되돌리기용으로 남기고 그보다 오래된 것은 지웁니다.</p></li><li><p>적재한 팩 버전을 NetworkManager가 모든 이벤트의 <code>content_version</code>에 넣습니다. 팩이 없으면 <code>base</code>입니다.</p></li><li><p>필수 업데이트 화면: “새 버전이 필요합니다” + 다운로드 버튼(<code>OS.shell_open(download_page)</code>) + “오프라인으로 계속”. 오프라인으로 계속하면 학습 이벤트는 디스크 큐에만 쌓고, 업데이트 후 보냅니다.</p></li><li><p>팩 만들기: <code>res://content/</code>만 포함하는 내보내기 프리셋 “Content Pack”을 두고 <code>godot --headless --export-pack &quot;Content Pack&quot; build/packs/content-2026.11.19.pck</code>로 만듭니다. 파일과 SHA-256을 서버 파트에 넘기면 매니페스트가 갱신됩니다. <code>tools/make_pack.ps1</code>로 묶어 둡니다.</p></li><li><p>완료 기준:</p><ul><li><p><code>min_build</code>를 올리면 필수 안내, <code>latest_build</code>만 올리면 선택 안내 후 플레이</p></li><li><p>새 팩을 올리고 재시작하면 바뀐 문제가 보이고 이벤트 <code>content_version</code>이 바뀜</p></li><li><p>해시가 틀린 팩은 적용되지 않고 이전 팩으로 실행</p></li><li><p>네트워크가 없으면 5초 안에 마지막 팩으로 실행</p></li></ul></li></ul>
+<p><strong>업데이트 진행 이벤트 보내기</strong></p>
+<ul><li><p>위 흐름의 각 단계에서 공통 계약의 업데이트 이벤트를 NetworkManager로 보냅니다. <code>run()</code> 끝에 <code>update_checked</code>, 안내 화면에서 <code>update_prompted</code>·<code>update_accepted</code>·<code>update_dismissed</code>, <code>_ensure_pack()</code>에서 <code>pack_download_started</code>·<code>_succeeded</code>·<code>_failed</code>, <code>_mount_installed()</code>에서 <code>pack_mounted</code>입니다.</p></li><li><p>이벤트는 G2 디스크 큐를 거칩니다. 매니페스트를 못 읽은 경우(<code>result: offline</code>)도 큐에 넣었다가 연결되면 보냅니다.</p></li><li><p><code>build_changed</code>: 시작할 때 <code>user://last_build</code>의 값과 현재 빌드가 다르면 보내고 파일을 갱신합니다. EXE 업데이트가 실제로 끝났는지는 이 이벤트로만 알 수 있습니다.</p></li><li><p><code>bytes</code>는 <code>HTTPRequest.get_downloaded_bytes()</code>, <code>duration_ms</code>는 <code>Time.get_ticks_msec()</code> 차이로 쟽니다.</p></li><li><p>필수 업데이트 상태에서는 학습 이벤트만 큐에 남기고, 업데이트 이벤트는 바로 보냅니다.</p></li><li><p>완료 기준: 해시가 틀린 팩을 올리면 서버 업데이트 화면에 <code>hash_mismatch</code> 실패가 뜨고, 새 EXE로 바꾸면 <code>build_changed</code> 후 보급률이 오름.</p></li></ul>
+<h3 id="g6-회원-식별과-인증-p1-1120-이후">G6. 회원 식별과 인증 (P1, 11.20 이후)</h3>
+<ul><li><p>로컬 계정 비밀번호를 평문으로 저장하지 않습니다. 로컬 계정이 꼭 필요하지 않으면 제거합니다.</p></li><li><p><code>player_id</code>는 런처의 설치 ID를 씁니다. 런처가 <code>NODEVERSE_PLAYER_ID</code> 환경 변수로 넘기도록 파이프라인 파트와 맞춥니다.</p></li><li><p>파이프라인이 설치별 단기 토큰을 제공하면 게임 안의 고정 API 키를 제거합니다.</p></li></ul>
+<h3 id="g7-itchio-배포-마무리-단계-1124-이후">G7. itch.io 배포 (마무리 단계, 11.24 이후)</h3>
+<p>기능 개발이 끝난 뒤 마지막에 합니다. G5 덕분에 게임 코드는 고치지 않습니다.</p>
+<ul><li><p><code>build/windows/</code>에 <code>.itch.toml</code>을 추가해 itch 앱이 게임 EXE가 아니라 런처를 실행하게 합니다.</p></li></ul>
+<pre><code class="language-toml">[[actions]]
+name = &quot;play&quot;
+path = &quot;launcher.exe&quot;
+args = [&quot;NODEVERSE.exe&quot;, &quot;--build&quot;, &quot;0.3.0&quot;]</code></pre>
+<ul><li><p>업로드: <code>butler push build/windows &lt;계정&gt;/nodeverse:windows-stable --userversion 0.3.0</code>. <code>--userversion</code>은 <code>application/config/version</code>과 같게 둡니다. butler는 바뀐 부분만 올리고, itch 앱 사용자는 EXE가 자동으로 갱신됩니다.</p></li><li><p>서버 파트가 매니페스트 <code>download_page</code>와 포털 다운로드 링크를 itch.io 페이지로 바꿉니다. 브라우저로 받은 사용자는 이 링크로 새 버전을 받습니다.</p></li><li><p>리소스 팩은 계속 우리 서버에서 받습니다. itch.io는 EXE 배포만 맡습니다.</p></li><li><p>외부 PC에서 브라우저 다운로드와 itch 앱 설치를 각각 시험하고, itch 앱 샌드박스를 켠 상태로 한 번 더 실행합니다(저장 위치가 달라지는지 확인).</p></li><li><p>itch 페이지에 SmartScreen 안내 문구를 넣습니다.</p></li></ul>
+<h2 id="완료-점검">완료 점검</h2>
+<ul><li data-checked="false"><p><input type="checkbox" disabled> Groq 키 폐기와 저장소 정리</p></li><li data-checked="false"><p><input type="checkbox" disabled> v2 이벤트 8종이 24개 미니게임에서 수락됨</p></li><li data-checked="false"><p><input type="checkbox" disabled> attempt_succeeded 중복 송신 없음</p></li><li data-checked="false"><p><input type="checkbox" disabled> 오프라인 플레이 후 유실·중복 없음</p></li><li data-checked="false"><p><input type="checkbox" disabled> 정상 종료가 exit_normal로 분류됨</p></li><li data-checked="false"><p><input type="checkbox" disabled> ZIP으로 전달한 EXE가 외부 PC에서 실행·전송됨</p></li><li data-checked="false"><p><input type="checkbox" disabled> 필수·선택 업데이트 안내 동작</p></li><li data-checked="false"><p><input type="checkbox" disabled> 리소스 팩 다운로드·해시 검증·오프라인 폴백, content_version 기록</p></li><li data-checked="false"><p><input type="checkbox" disabled> 업데이트 진행 이벤트 9종이 서버 화면에 반영됨</p></li><li data-checked="false"><p><input type="checkbox" disabled> 평문 비밀번호 저장 제거</p></li><li data-checked="false"><p><input type="checkbox" disabled> (마무리 단계) itch.io에서 받은 EXE 실행·자동 갱신 확인</p></li></ul>
+
+</body></html>

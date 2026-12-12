@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="ko"><head><meta charset="utf-8"><title>NODEVERSE 파이프라인 파트 구현 지시서</title>
+<style>body{font-family:sans-serif;max-width:900px;margin:2rem auto;padding:0 1rem;line-height:1.6}table{border-collapse:collapse}td,th{border:1px solid #ccc;padding:4px 8px}pre{background:#f5f5f5;padding:8px;overflow:auto}</style></head><body>
+<h1 id="nodeverse-파이프라인-파트-구현-지시서">NODEVERSE 파이프라인 파트 구현 지시서</h1>
+<p><time data-atom="date" datetime="2026-11-16">2026-11-16</time></p>
+<p>파이프라인 파트는 <time data-atom="date" datetime="2026-11-20">2026-11-20</time>까지 Kafka → Spark → Delta Lake(Bronze·Silver·Gold) → MongoDB 실시간 컬렉션을 연결하고, 강제 종료 후 재시작해도 결과가 같다는 것을 시연할 수 있게 만듭니다. 게임·서버 파트 지시서와 같은 공통 계약을 씁니다.</p>
+<h2 id="일정과-의존-순서">일정과 의존 순서</h2>
+<p>11.16 오전에 세 파트가 아래 공통 계약을 확정하고, 이후에는 각자 병행합니다. 서버는 Gold 데이터가 나오기 전에 목업 데이터로 화면을 먼저 만듭니다.</p>
+<table><thead><tr><th>날짜</th><th>게임</th><th>파이프라인</th><th>서버</th></tr></thead><tbody><tr><td>11.16 (월) 오전</td><td>공통 계약 확정</td><td>공통 계약 확정</td><td>공통 계약 확정</td></tr><tr><td>11.16–17</td><td>이벤트 v2 송신, 보안 조치</td><td>토픽 재구성, Delta Bronze</td><td>주제 24종 매핑, 목업 데이터로 실시간 화면</td></tr><tr><td>11.18 (수)</td><td>디스크 큐, 종료 마커</td><td>Silver MERGE</td><td>실시간 지표 API</td></tr><tr><td>11.19 (목)</td><td>Windows EXE 빌드, 업데이트 확인·리소스 팩</td><td>Gold 윈도 집계, MongoDB 동기화</td><td>수집 경로 정리, 업데이트 매니페스트 API</td></tr><tr><td>11.20 (금)</td><td>외부 PC 종단 시험(ZIP 전달), 업데이트 시험</td><td>강제 종료 시연, 부하 시험</td><td>실데이터로 화면 확인</td></tr><tr><td>11.23 (월)</td><td>통합 완료</td><td>통합 완료</td><td>통합 완료</td></tr><tr><td>마무리 단계 (11.24 이후)</td><td>itch.io 배포</td><td>시연 리허설</td><td>포털·매니페스트를 itch.io 링크로 교체</td></tr></tbody></table>
+<p>최종 발표는 12.1(화)입니다. 계약을 바꾸어야 하면 세 문서의 공통 계약을 함께 고칩니다.</p>
+<h2 id="공통-계약">공통 계약</h2>
+<p>세 파트가 같은 내용을 가진 절입니다. 게임은 이 형식으로 보내고, 파이프라인은 이 형식으로 쌓고, 서버는 이 형식으로 읽습니다.</p>
+<h3 id="학습-이벤트-스키마-v2">학습 이벤트 스키마 v2</h3>
+<pre><code class="language-json">{
+  &quot;schema_version&quot;: 2,
+  &quot;event_id&quot;: &quot;6f1c9a3e-6c1b-4b7e-9d0a-2f4c8e1b7a55&quot;,
+  &quot;player_id&quot;: &quot;설치 ID (NODEVERSE_PLAYER_ID)&quot;,
+  &quot;session_id&quot;: &quot;uuid4&quot;,
+  &quot;run_id&quot;: &quot;uuid4&quot;,
+  &quot;attempt_id&quot;: &quot;uuid4&quot;,
+  &quot;minigame_id&quot;: &quot;ST04&quot;,
+  &quot;category&quot;: &quot;DS&quot;,
+  &quot;build_version&quot;: &quot;0.3.0&quot;,
+  &quot;content_version&quot;: &quot;content-2026.11.19&quot;,
+  &quot;event_type&quot;: &quot;operation_failed&quot;,
+  &quot;occurred_at&quot;: &quot;2026-11-18T03:40:12.345Z&quot;,
+  &quot;sequence&quot;: 17,
+  &quot;details&quot;: {&quot;operation&quot;: &quot;push&quot;, &quot;failure_reason&quot;: &quot;queue_full&quot;, &quot;level&quot;: 2, &quot;moves&quot;: 14, &quot;mistakes&quot;: 1}
+}</code></pre>
+<table><thead><tr><th>필드</th><th>규칙</th></tr></thead><tbody><tr><td><code>event_type</code></td><td><code>problem_started</code>, <code>attempt_started</code>, <code>operation_succeeded</code>, <code>operation_failed</code>, <code>hint_used</code>, <code>attempt_succeeded</code>, <code>attempt_failed</code>, <code>problem_completed</code> 중 하나</td></tr><tr><td><code>minigame_id</code></td><td><code>scripts/learning_catalog.gd</code>의 실행 ID 24종 (ST01, DS09, ALG01, SQL01, DATA01 등)</td></tr><tr><td><code>category</code></td><td><code>DS</code>, <code>ALGO</code>, <code>SQL</code>, <code>DATA</code></td></tr><tr><td><code>details</code></td><td>평평한 객체, 2KB 이하. 허용 키: <code>operation</code>, <code>failure_reason</code>, <code>level</code>, <code>moves</code>, <code>mistakes</code>, <code>stars</code>, <code>hint_id</code>, <code>state_before</code>, <code>state_after</code>. 그 외 키는 422</td></tr><tr><td><code>sequence</code></td><td>세션마다 1부터 1씩 증가</td></tr><tr><td><code>occurred_at</code></td><td>UTC ISO-8601, 밀리초 3자리 + Z. 5분 넘는 미래는 422, 6일보다 오래되면 422 + DLQ too_old</td></tr><tr><td>재전송</td><td>같은 <code>event_id</code>와 같은 본문 그대로(503·응답 유실 때). 422는 재전송하지 않음. 같은 ID에 다른 내용이면 id_conflict로 격리</td></tr><tr><td>build_version · content_version</td><td>EXE 버전(application/config/version)과 적재된 리소스 팩 버전(팩이 없으면 base). 업데이트 전후 비교에 씀</td></tr></tbody></table>
+<p>실행·종료 이벤트(<code>run_started</code>, <code>run_heartbeat</code>, <code>exit_*</code>)는 지금 런처 형식을 그대로 씁니다.</p>
+<p>수집 API는 <code>POST /v2/events</code>(단일 이벤트, 헤더 <code>X-API-Key</code>, 202 = Kafka 접수)입니다. 기존 <code>/v1/events</code>는 전환 기간 동안 실행 이벤트(run_*, exit_*)만 받습니다.</p>
+<h3 id="수집-규칙-1116-파이프라인-구현-반영">수집 규칙 (11.16 파이프라인 구현 반영)</h3>
+<p><code>POST /v2/events</code> 하나가 <code>event_type</code>으로 이벤트를 나눕니다.</p>
+<table><thead><tr><th>이벤트</th><th>event_type</th><th>토픽 (키)</th></tr></thead><tbody><tr><td>학습</td><td>8종</td><td><code>nv.learning.v2</code> (<code>session_id</code>)</td></tr><tr><td>업데이트</td><td>9종</td><td><code>nv.update.v1</code> (<code>player_id</code>)</td></tr><tr><td>실행·종료</td><td><code>run_*</code>, <code>exit_*</code></td><td><code>nv.runtime.v1</code> (<code>run_id</code>)</td></tr></tbody></table>
+<table><thead><tr><th>규칙</th><th>내용</th></tr></thead><tbody><tr><td>식별자</td><td><code>session_id</code>, <code>run_id</code>, <code>attempt_id</code>는 UUID(<code>attempt_id</code>는 선택). <code>player_id</code>는 설치 ID(런처가 넘기는 <code>NODEVERSE_PLAYER_ID</code>)이고 회원 UUID는 넣지 않음</td></tr><tr><td>시각</td><td><code>occurred_at</code>은 UTC 밀리초 3자리 + Z(예: <code>2026-11-18T03:40:12.345Z</code>). 5분 넘는 미래는 422</td></tr><tr><td>6일 기준선</td><td><code>occurred_at</code>이 6일보다 오래되면 422 + DLQ reason <code>too_old</code>. 게임·런처는 6일 넘은 대기 이벤트를 보내지 않고 버림. Silver 중복 판정 상태와 Kafka 보관이 7일이기 때문</td></tr><tr><td>카탈로그</td><td><code>minigame_id</code>와 <code>category</code>가 카탈로그와 일치해야 함. <code>build_version</code>은 <code>주.부.수</code></td></tr><tr><td>업데이트 필수 details</td><td><code>update_checked</code>→<code>result</code>, <code>update_prompted</code>→<code>kind</code>, <code>pack_download_failed</code>→<code>failure_reason</code>, <code>build_changed</code>→<code>from_version</code></td></tr><tr><td>재전송</td><td>422는 재전송하지 않음. 503·응답 유실은 같은 <code>event_id</code>·같은 본문으로 재전송</td></tr><tr><td>중복·충돌</td><td>같은 <code>event_id</code>·같은 내용은 한 번만 반영, 다른 내용은 <code>silver.quarantine</code>에 <code>id_conflict</code>로 격리. 수집 API가 <code>payload_hash</code>(받은 시각을 뻘 정렬 JSON의 SHA-256)를 붙임</td></tr><tr><td>DLQ 레코드</td><td><code>reason</code>, <code>errors</code>, <code>endpoint</code>, <code>received_at</code>, <code>raw</code>(4KB까지), <code>raw_truncated</code>. reason은 <code>invalid_json</code>, <code>unknown_event_type</code>, <code>schema_error</code>, <code>too_old</code>. 401·413은 DLQ에 남기지 않음</td></tr></tbody></table>
+<h3 id="kafka-토픽">Kafka 토픽</h3>
+<table><thead><tr><th>토픽</th><th>내용</th><th>키</th><th>파티션</th></tr></thead><tbody><tr><td><code>nv.learning.v2</code></td><td>학습 이벤트</td><td><code>session_id</code></td><td>6</td></tr><tr><td><code>nv.runtime.v1</code></td><td>실행·종료 이벤트</td><td><code>run_id</code></td><td>3</td></tr><tr><td><code>nv.bundle.v2</code></td><td>v2 관계 묶음</td><td><code>member_id</code></td><td>3</td></tr><tr><td><code>nv.dlq.v1</code></td><td>파싱 실패·스키마 오류</td><td>원본 키</td><td>3</td></tr><tr><td>nv.update.v1</td><td>업데이트 진행 이벤트</td><td>player_id</td><td>3</td></tr></tbody></table>
+<p>보관은 7일, 복제 계수는 3(min ISR 2, 브로커 3대)입니다. nv.bundle.v2는 예약만 해 두고 지금은 쓰지 않습니다.</p>
+<h3 id="delta-테이블-datadelta">Delta 테이블 (<code>/data/delta</code>)</h3>
+<table><thead><tr><th>테이블</th><th>내용</th><th>쓰기 방식</th></tr></thead><tbody><tr><td><code>bronze.game_events</code></td><td><code>value</code>, <code>topic</code>, <code>partition</code>, <code>offset</code>, <code>kafka_ts</code>, <code>ingest_date</code>(파티션)</td><td>Append</td></tr><tr><td><code>silver.learning_events</code></td><td>v2 필드 + <code>event_time</code>, <code>received_at</code>, <code>event_date</code>(파티션)</td><td><code>중복 제거 + Append</code></td></tr><tr><td><code>silver.quarantine</code></td><td>Kafka 위치, 사유, 원본</td><td>Append</td></tr><tr><td><code>gold.minigame_1m</code></td><td><code>window_start</code>, <code>window_end</code>, <code>minigame_id</code>, <code>category</code>, <code>attempts</code>, <code>successes</code>, <code>failures</code>, <code>hints</code>, <code>players</code>, <code>success_rate</code></td><td>(<code>window_start</code>, <code>minigame_id</code>) MERGE</td></tr><tr><td><code>gold.failure_alerts</code></td><td>5분 창(1분 간격)의 <code>attempts</code>, <code>failures</code>, <code>failure_rate</code>, <code>alert</code></td><td>(<code>window_start</code>, <code>minigame_id</code>) MERGE</td></tr><tr><td>silver.update_events</td><td>업데이트 이벤트 필드 + received_at, event_date(파티션)</td><td>중복 제거 + Append</td></tr><tr><td>gold.update_progress_5m</td><td>window_start, target_version, checks, prompted, accepted, dismissed, downloads_started, downloads_succeeded, downloads_failed, mounted, failure_rate, p50_duration_ms, top_failure_reason</td><td>(window_start, target_version) MERGE</td></tr><tr><td>gold.version_adoption</td><td>최근 24시간 설치 ID 기준 kind(build/content), version, installs, share. 1분마다 갱신</td><td>(kind, version) MERGE</td></tr></tbody></table>
+<p><code>event_time</code>은 <code>occurred_at</code>을 쓰되, <code>received_at</code>과 5분 넘게 차이 나면 <code>received_at</code>을 씁니다. 워터마크는 2분입니다. 경고 조건은 시도 20회 이상, 실패율 0.4 이상, 직전 30분 평균의 1.5배 이상입니다.</p>
+<h3 id="대시보드용-mongodb-컬렉션-nodeverselogs">대시보드용 MongoDB 컬렉션 (<code>nodeverse_logs</code>)</h3>
+<table><thead><tr><th>컬렉션</th><th><code>_id</code></th><th>내용</th></tr></thead><tbody><tr><td><code>rt_minigame_1m</code></td><td><code>{minigame_id}:{window_start}</code></td><td><code>gold.minigame_1m</code> 필드 + <code>updated_at</code></td></tr><tr><td><code>rt_alerts</code></td><td><code>{minigame_id}:{window_start}</code></td><td><code>gold.failure_alerts</code> 필드 + <code>updated_at</code></td></tr><tr><td><code>rt_summary</code></td><td><code>global</code></td><td><code>events_last_1m</code>, <code>active_sessions_5m</code>, <code>updated_at</code></td></tr><tr><td>rt_updates</td><td>{target_version}:{window_start}</td><td>gold.update_progress_5m 필드 + updated_at</td></tr><tr><td>rt_versions</td><td>{kind}:{version}</td><td>gold.version_adoption 필드 + updated_at</td></tr></tbody></table>
+<p>쓰는 쪽은 파이프라인 Spark뿐이고, 서버는 읽기만 합니다. 모두 <code>_id</code> 기준 upsert라 같은 배치를 다시 처리해도 값이 늘어나지 않습니다. rt_versions는 24시간 동안 보이지 않은 버전을 삭제합니다.</p>
+<h3 id="대시보드-반영-지연-제약사항">대시보드 반영 지연 (제약사항)</h3>
+<p>이벤트가 수집된 뒤 MongoDB <code>rt_*</code>에 반영되기까지 평시 약 10~18초 걸립니다. Bronze → Silver → Gold 세 단계가 각자 트리거 주기로 커밋하는 Delta 구조 때문이고, 오류가 아니라 설계상 제약입니다. 서버는 화면에 “실시간 값은 약 10~18초 늦게 반영됩니다”를 표기하고 각 값의 <code>updated_at</code>을 보여 줍니다. <code>rt_summary</code>는 10초, <code>rt_versions</code>는 60초마다 갱신됩니다.</p>
+<h3 id="게임-업데이트-매니페스트">게임 업데이트 매니페스트</h3>
+<p>서버가 <code>GET /api/game/manifest?channel=windows-stable</code>로 공개합니다(인증 없음, HTTPS, 60초 캐시). 게임은 시작할 때 한 번 읽습니다.</p>
+<pre><code class="language-json">{
+  &quot;channel&quot;: &quot;windows-stable&quot;,
+  &quot;latest_build&quot;: &quot;0.3.1&quot;,
+  &quot;min_build&quot;: &quot;0.3.0&quot;,
+  &quot;download_page&quot;: &quot;https://&lt;서버&gt;/download/&quot;,
+  &quot;notes&quot;: &quot;SQL 문제 4개 추가&quot;,
+  &quot;content&quot;: {
+    &quot;version&quot;: &quot;content-2026.11.19&quot;,
+    &quot;packs&quot;: [
+      {&quot;file&quot;: &quot;content-2026.11.19.pck&quot;,
+       &quot;url&quot;: &quot;https://&lt;서버&gt;/downloads/packs/content-2026.11.19.pck&quot;,
+       &quot;sha256&quot;: &quot;64자리 16진수&quot;, &quot;size&quot;: 1834201, &quot;min_build&quot;: &quot;0.3.0&quot;}
+    ]
+  }
+}</code></pre>
+<table><thead><tr><th>필드</th><th>규칙</th></tr></thead><tbody><tr><td><code>min_build</code></td><td>EXE가 이보다 낮으면 필수 업데이트. 시작 화면에서 다운로드 페이지를 안내하고, 계속하면 학습 이벤트는 보내지 않고 디스크 큐에만 둠(업데이트 이벤트는 보냄)</td></tr><tr><td><code>latest_build</code></td><td>EXE가 이보다 낮으면 선택 업데이트. 안내만 하고 그대로 플레이</td></tr><tr><td><code>download_page</code></td><td>새 EXE를 받는 곳. 지금은 포털 다운로드 페이지(ZIP), 마무리 단계에서 itch.io 페이지로 바꿈(게임 수정 없음)</td></tr><tr><td><code>content.packs[]</code></td><td>리소스 팩(.pck). <code>sha256</code>이 맞고 EXE가 팩의 <code>min_build</code> 이상일 때만 적용</td></tr><tr><td><code>content.version</code></td><td>적재된 팩 버전. 이벤트의 <code>content_version</code>에 그대로 기록</td></tr></tbody></table>
+<p>버전은 <code>주.부.수</code> 숫자 비교입니다. 업데이트는 두 갈래로 나눕니다. 코드가 바뀌면 새 EXE를 받고, 문제 데이터·레벨·이미지만 바뀌면 리소스 팩만 받습니다. 파이프라인은 매니페스트를 다루지 않고, 이벤트의 <code>build_version</code>·<code>content_version</code>을 Silver까지 그대로 보존합니다.</p>
+<h3 id="업데이트-진행-이벤트">업데이트 진행 이벤트</h3>
+<p>게임이 업데이트 단계마다 보내는 이벤트입니다. 같은 <code>POST /v2/events</code>로 보내고, 수집 API가 <code>event_type</code>을 보고 <code>nv.update.v1</code>로 나눕니다. 필수 업데이트 대상이라 학습 이벤트를 멈춘 상태에서도 이 이벤트는 보냅니다. 그래야 어느 설치가 어느 단계에서 멈췄는지 볼 수 있습니다.</p>
+<pre><code class="language-json">{
+  &quot;schema_version&quot;: 2,
+  &quot;event_id&quot;: &quot;uuid4&quot;,
+  &quot;player_id&quot;: &quot;설치 ID&quot;,
+  &quot;run_id&quot;: &quot;uuid4&quot;,
+  &quot;build_version&quot;: &quot;0.3.0&quot;,
+  &quot;content_version&quot;: &quot;content-2026.11.12&quot;,
+  &quot;event_type&quot;: &quot;pack_download_failed&quot;,
+  &quot;occurred_at&quot;: &quot;2026-11-20T02:10:05.120Z&quot;,
+  &quot;details&quot;: {&quot;target_version&quot;: &quot;content-2026.11.19&quot;, &quot;failure_reason&quot;: &quot;hash_mismatch&quot;, &quot;bytes&quot;: 1834201, &quot;duration_ms&quot;: 8120}
+}</code></pre>
+<table><thead><tr><th>event_type</th><th>보내는 시점</th></tr></thead><tbody><tr><td><code>update_checked</code></td><td>매니페스트 확인 후. <code>details.result</code> = up_to_date, optional, required, offline</td></tr><tr><td><code>update_prompted</code></td><td>업데이트 안내를 띄웠을 때. <code>details.kind</code> = required, optional</td></tr><tr><td><code>update_accepted</code> / <code>update_dismissed</code></td><td>다운로드 페이지를 열었을 때 / 닫거나 오프라인으로 계속할 때</td></tr><tr><td><code>pack_download_started</code></td><td>팩 내려받기 시작</td></tr><tr><td><code>pack_download_succeeded</code></td><td>해시 검증까지 성공. <code>bytes</code>, <code>duration_ms</code> 포함</td></tr><tr><td><code>pack_download_failed</code></td><td>실패. <code>failure_reason</code> = network, http_error, hash_mismatch, disk</td></tr><tr><td><code>pack_mounted</code></td><td>팩을 적재했을 때</td></tr><tr><td><code>build_changed</code></td><td>새 EXE로 처음 실행했을 때. <code>details.from_version</code>에 이전 빌드</td></tr></tbody></table>
+<p><code>details</code> 허용 키는 <code>target_version</code>, <code>result</code>, <code>kind</code>, <code>failure_reason</code>, <code>bytes</code>, <code>duration_ms</code>, <code>from_version</code>입니다. 업데이트 이벤트는 오프라인 동안 큐에 쌓였다가 늦게 도착할 수 있으므로 워터마크를 10분으로 둡니다. 보급률(<code>share</code>)은 최근 24시간에 이벤트를 보낸 설치 ID 중 해당 버전 비율입니다.</p>
+<h2 id="파이프라인-파트-작업">파이프라인 파트 작업</h2>
+<p>대상은 <code>jobless-fish/NVG</code> 저장소 <code>feature/codex-live-direct-sink</code> 브랜치의 <code>pipeline/</code> 폴더입니다. 지금 돌아가는 <code>stream.py</code>(MongoDB 정제·<code>direct_outbox</code>)와 <code>direct-writer</code>는 그대로 두고, Delta 경로는 새 Spark 작업 <code>delta_stream.py</code>로 추가합니다. 1차 파이프라인을 깨지 않고 옆에 붙이는 방식입니다.</p>
+<h3 id="p1-토픽-재구성과-수집-api-v2-111617-p0">P1. 토픽 재구성과 수집 API v2 (11.16–17, P0)</h3>
+<ul><li><p><code>compose.yaml</code>의 <code>topic-init</code>에 공통 계약의 토픽 4개를 만드는 명령을 추가합니다. <code>game.events.v1</code>은 전환이 끝날 때까지 유지합니다.</p></li><li><p><code>gateway.py</code>에 <code>POST /v2/events</code>를 추가합니다. <code>LearningEventV2</code> 모델은 <code>extra=&quot;forbid&quot;</code>, <code>event_type</code>은 8종 Literal, <code>details</code>는 허용 키만 가진 별도 모델(같은 <code>forbid</code>)과 2KB 제한으로 검사합니다.</p></li><li><p>통과한 이벤트에 <code>received_at</code>(서버 UTC)을 붙여 <code>nv.learning.v2</code>에 키 <code>session_id</code>로 보냅니다. 실행·종료 이벤트(<code>RuntimeEvent</code>)는 <code>nv.runtime.v1</code>에 키 <code>run_id</code>로 보냅니다.</p></li><li><p>검사에 실패한 요청은 422로 돌려주고, 원본 일부와 사유를 <code>nv.dlq.v1</code>에 남깁니다.</p></li><li><p>미니게임별 토픽은 만들지 않습니다. 24개 토픽은 파티션·소비자 관리만 늘고 실시간 집계는 어차피 전체를 읽어야 하므로, 이벤트 종류별 토픽에 <code>minigame_id</code>를 필드로 둡니다.</p></li><li><p>완료 기준: 게임의 v2 이벤트가 202, 허용 외 키가 422 + DLQ 1건.</p></li></ul>
+<p><strong>11.16 구현 반영:</strong> 분류·검사·DLQ는 공통 계약 “수집 규칙”대로 합니다. 토픽은 업데이트 토픽까지 5개입니다. <code>RuntimeEvent</code>는 <code>/v2/events</code>와 <code>/v1/events</code> 양쪽에서 받고, 받은 본문에 <code>payload_hash</code>를 붙여 Kafka에 납니다. <code>occurred_at</code>이 6일보다 오래되면 422와 DLQ <code>too_old</code>로 돌려줍니다. 401·413은 DLQ에 남기지 않습니다.</p>
+<h3 id="p2-delta-bronze-111617-p0">P2. Delta Bronze (11.16–17, P0)</h3>
+<ul><li><p><code>Dockerfile.spark</code>와 <code>compose.yaml</code>의 <code>spark-submit</code>에 Delta를 추가하고, <code>/data/delta</code>를 볼륨으로 둡니다.</p></li></ul>
+<pre><code class="language-bash">--packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.3,io.delta:delta-spark_2.12:3.2.1
+--conf spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension
+--conf spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog
+--conf spark.sql.warehouse.dir=/data/delta</code></pre>
+<pre><code class="language-python">src = (spark.readStream.format(&quot;kafka&quot;)
+       .option(&quot;kafka.bootstrap.servers&quot;, &quot;kafka:9092&quot;)
+       .option(&quot;subscribe&quot;, &quot;nv.learning.v2,nv.runtime.v1,nv.update.v1&quot;)
+       .option(&quot;startingOffsets&quot;, &quot;earliest&quot;).load())
+bronze = src.selectExpr(&quot;CAST(value AS STRING) AS value&quot;, &quot;topic&quot;, &quot;partition&quot;, &quot;offset&quot;,
+                        &quot;timestamp AS kafka_ts&quot;, &quot;to_date(timestamp) AS ingest_date&quot;)
+(bronze.writeStream.format(&quot;delta&quot;).partitionBy(&quot;ingest_date&quot;)
+   .option(&quot;checkpointLocation&quot;, &quot;/data/checkpoints/bronze&quot;)
+   .trigger(processingTime=&quot;5 seconds&quot;).toTable(&quot;bronze.game_events&quot;))</code></pre>
+<ul><li><p>완료 기준: Bronze 행 수 = 두 토픽 오프셋 합계, <code>DESCRIBE HISTORY bronze.game_events</code>에 5초마다 커밋.</p></li></ul>
+<ul><li><p>테이블은 경로(<code>/data/delta/...</code>)에 저장하고, Spark 세션을 열 때마다 이름(<code>bronze.game_events</code> 등)으로 다시 등록합니다. 체크포인트는 <code>/data/checkpoints/&lt;스트림&gt;</code>에 둡니다(11.16 구현 반영).</p></li></ul>
+<h3 id="p3-silver-중복-제거와-격리-1118-p0-1116-구현-반영">P3. Silver 중복 제거와 격리 (11.18, P0) · 11.16 구현 반영</h3>
+<p>Silver는 MERGE를 쓰지 않습니다. 상태 저장소로 중복을 걸러 Append하고, 같은 ID·다른 내용 판별은 따로 도는 감사 스트림이 맡습니다. MERGE는 Gold에서만 씁니다. Silver가 커질수록 느려지는 배치마다의 전체 MERGE를 피하려는 것입니다.</p>
+<ul><li><p>Bronze를 Delta 스트림으로 읽어 <code>from_json</code>으로 v2 스키마를 적용합니다. 파싱 실패는 <code>silver.quarantine</code>(사유 <code>invalid_json</code>)으로 보냅니다.</p></li><li><p><code>event_time</code>을 공통 계약 규칙대로 계산한 뒤, 7일 워터마크 안에서 <code>event_id</code> 중복을 걸러 <code>silver.learning_events</code>·<code>silver.update_events</code>에 Append합니다. 상태 보관 7일은 Kafka 보관과 같고, 수집 API의 6일 기준선이 이 안쪽을 보장합니다.</p></li><li><p><code>toLocalIterator()</code>로 한 건씩 도는 처리는 쓰지 않습니다.</p></li></ul>
+<pre><code class="language-python">ev = parse_v2(bronze_stream).withColumn(&quot;event_time&quot;, F.when(
+        F.abs(F.col(&quot;occurred_at&quot;).cast(&quot;long&quot;) - F.col(&quot;received_at&quot;).cast(&quot;long&quot;)) &gt; 300,
+        F.col(&quot;received_at&quot;)).otherwise(F.col(&quot;occurred_at&quot;)))
+(ev.withWatermark(&quot;event_time&quot;, &quot;7 days&quot;)
+   .dropDuplicatesWithinWatermark([&quot;event_id&quot;])
+   .writeStream.format(&quot;delta&quot;)
+   .option(&quot;checkpointLocation&quot;, &quot;/data/checkpoints/silver_learning&quot;)
+   .trigger(processingTime=&quot;5 seconds&quot;)
+   .start(&quot;/data/delta/silver/learning_events&quot;))</code></pre>
+<ul><li><p>감사 스트림(30초 트리거): 새 Bronze 행의 <code>event_id</code>·<code>payload_hash</code>를 Silver와 비교해, 같은 ID인데 해시가 다르면 <code>silver.quarantine</code>에 <code>id_conflict</code>로 Append합니다. 중복 제거가 먼저 들어온 하나만 남기므로, 충돌은 이 스트림으로만 드러납니다.</p></li><li><p>완료 기준: 같은 이벤트 100건을 두 번 보내도 Silver 100행. 같은 ID·다른 내용 1건은 30초 안에 격리 1건. 스트림을 강제 종료한 뒤 다시 시작해도 행 수가 같음.</p></li></ul>
+<h3 id="p4-gold-윈도-집계와-mongodb-동기화-1119-p0">P4. Gold 윈도 집계와 MongoDB 동기화 (11.19, P0)</h3>
+<ul><li><p>Silver를 스트림으로 읽고 <code>withWatermark(&quot;event_time&quot;, &quot;2 minutes&quot;)</code>를 겁니다.</p></li><li><p><code>gold.minigame_1m</code>: 1분 고정 창, <code>minigame_id</code>·<code>category</code>로 묶습니다. <code>attempts</code> = <code>attempt_started</code> 수, <code>successes</code> = <code>attempt_succeeded</code>, <code>failures</code> = <code>attempt_failed</code>, <code>hints</code> = <code>hint_used</code>, <code>players</code> = <code>approx_count_distinct(player_id)</code>(스트리밍에서는 정확한 distinct가 안 됨), <code>success_rate</code> = successes / (successes + failures).</p></li><li><p><code>gold.failure_alerts</code>: 5분 창을 1분 간격으로 밀며 같은 값을 계산하고, 공통 계약의 경고 조건을 <code>foreachBatch</code>에서 직전 30분 Gold 값과 비교해 <code>alert</code>를 정합니다.</p></li><li><p>출력 모드는 <code>update</code>, <code>foreachBatch</code>에서 Gold를 (<code>window_start</code>, <code>minigame_id</code>) MERGE로 쓰고 같은 행을 MongoDB <code>rt_minigame_1m</code>·<code>rt_alerts</code>에 <code>_id</code> upsert합니다. <code>rt_summary</code>는 같은 배치에서 Silver 최근 1분 이벤트 수와 5분 활성 세션 수로 갱신합니다.</p></li><li><p>완료 기준: 이벤트 발생부터 <code>rt_minigame_1m.updated_at</code>까지 15초 이내.</p></li></ul>
+<ul><li><p><strong>11.16 구현 반영:</strong> Gold MERGE 조건에 배치의 가장 이른 <code>window_start</code> 이후 범위를 넣어(<code>t.window_start &gt;= &#39;&lt;최소값&gt;&#39; AND ...</code>) 테이블 전체를 훑지 않게 합니다. <code>rt_summary</code>는 10초 타이머, <code>version_adoption</code>은 60초 타이머로 갱신합니다.</p></li><li><p>평시 반영 지연은 약 10~18초입니다(공통 계약 “대시보드 반영 지연”). 위 15초 기준은 18초로 봅니다.</p></li></ul>
+<h3 id="p4-2-업데이트-진행-집계-1120-p0">P4-2. 업데이트 진행 집계 (11.20, P0)</h3>
+<p>게임 업데이트가 얼마나 퍼졌는지, 팩 다운로드가 어디서 실패하는지를 학습 이벤트와 같은 Kafka → Spark → Delta → MongoDB 경로로 보여 줍니다. 서버는 매니페스트를 제공하고, 그 결과를 세는 일은 파이프라인이 합니다.</p>
+<ul><li><p>수집 API: <code>UpdateEventV2</code> 모델(<code>event_type</code> 9종 Literal, <code>details</code> 허용 키만, <code>extra=&quot;forbid&quot;</code>)을 추가하고, <code>/v2/events</code>가 <code>event_type</code>으로 학습·업데이트를 구분해 <code>nv.update.v1</code>(키 <code>player_id</code>)에 보냅니다. P1의 <code>topic-init</code>에 이 토픽을 더합니다.</p></li><li><p>Bronze는 위 구독 목록대로 같이 쌓고, Silver는 P3와 같은 규칙(해시 비교, <code>event_id 중복 제거 + Append</code>)으로 <code>silver.update_events</code>에 따로 씁니다.</p></li><li><p><code>gold.update_progress_5m</code>: <code>withWatermark(&quot;event_time&quot;, &quot;10 minutes&quot;)</code>, 5분 고정 창, <code>details.target_version</code>으로 묶습니다. 건수는 <code>event_type</code>별 조건부 합계, <code>failure_rate</code> = failed / (succeeded + failed), 소요 시간은 <code>percentile_approx(duration_ms, 0.5)</code>, 가장 많은 실패 사유는 <code>foreachBatch</code>에서 계산합니다. 결과는 Gold MERGE 후 <code>rt_updates</code>에 upsert합니다.</p></li><li><p><code>gold.version_adoption</code>: 스트림이 아니라 1분마다 도는 배치 질의입니다(P4의 <code>foreachBatch</code> 안에서 호출). <code>silver.learning_events</code>와 <code>silver.update_events</code>의 최근 24시간에서 설치별 마지막 <code>build_version</code>·<code>content_version</code>을 고르고, 버전별 설치 수와 비율을 만들어 MERGE + <code>rt_versions</code> upsert합니다. 24시간 동안 없는 버전은 삭제합니다.</p></li></ul>
+<pre><code class="language-python">latest = (spark.sql(&quot;&quot;&quot;
+  SELECT player_id, build_version, content_version,
+         row_number() OVER (PARTITION BY player_id ORDER BY event_time DESC) AS rn
+  FROM (SELECT player_id, build_version, content_version, event_time FROM silver.learning_events
+        UNION ALL
+        SELECT player_id, build_version, content_version, event_time FROM silver.update_events)
+  WHERE event_time &gt;= current_timestamp() - INTERVAL 24 HOURS&quot;&quot;&quot;).where(&quot;rn = 1&quot;))</code></pre>
+<ul><li><p>완료 기준: 해시가 틀린 팩을 올리면 18초 안에 <code>rt_updates</code>에 <code>hash_mismatch</code> 실패가 잡히고, 새 EXE 시험 후 <code>rt_versions</code>의 비율이 바뀜. 오프라인으로 모인 업데이트 이벤트가 10분 안에 들어오면 같은 창에 반영됨.</p></li></ul>
+<h3 id="p5-런처-배포본-1119-p0">P5. 런처 배포본 (11.19, P0)</h3>
+<ul><li><p><code>launcher.py</code>를 PyInstaller <code>--onefile</code>로 <code>launcher.exe</code>로 만들어 게임 파트에 전달합니다.</p></li><li><p>런처가 이미 만드는 <code>installation_id</code>를 <code>NODEVERSE_PLAYER_ID</code> 환경 변수로 게임에 넘깁니다(게임 G5와 짝).</p></li><li><p>실행 이벤트 송신처를 <code>nv.runtime.v1</code>로 바뀐 수집 API에 맞춥니다.</p></li><li><p>지금은 <code>INGEST_KEY</code>가 사용자 PC에 있어야 합니다. 이번 주는 알려진 제약으로 두고, P7에서 설치별 단기 토큰으로 바꿉니다.</p></li></ul>
+<ul><li><p><strong>11.16 구현 반영:</strong> 런처 SQLite 대기열도 <code>occurred_at</code>이 6일보다 오래된 이벤트는 보내지 않고 지웁니다. 422는 재전송하지 않고 <code>rejected</code>로 격리하며, 503·응답 유실은 같은 <code>event_id</code>·같은 본문으로 다시 보냅니다.</p></li></ul>
+<h3 id="p6-강제-종료-시연과-부하-시험-1120-p0">P6. 강제 종료 시연과 부하 시험 (11.20, P0)</h3>
+<ul><li><p>강제 종료: <code>simulator.py</code>로 이벤트를 보내는 중에 <code>docker kill</code>로 Spark를 죽이고 재시작합니다. Bronze 행 수 = Kafka 오프셋 합계, Silver 행 수 = 보낸 고유 <code>event_id</code> 수, Gold 합계 = Silver 집계로 맞는지 확인합니다.</p></li><li><p>타임 트래블: <code>DESCRIBE HISTORY</code>와 <code>SELECT ... VERSION AS OF n</code>으로 재시작 전후 버전을 보여 줍니다. 발표 시연 대본으로 정리합니다.</p></li><li><p>부하: 가상 사용자 1,200명(24게임 × 50명), 초당 200건으로 10분. 수집 API 202 비율, Kafka 소비 지연, P4 완료 기준(15초)을 기록합니다.</p></li></ul>
+<h3 id="p7-이후-과제-p1-1123-이후">P7. 이후 과제 (P1, 11.23 이후)</h3>
+<ul><li><p>설치별 단기 토큰: 런처가 설치 시 <code>POST /v2/installations</code>로 토큰을 받고, 고정 키는 서버에만 둡니다. 요청 수 제한을 함께 둡니다.</p></li><li><p>브로커 3대 KRaft 구성(복제 3, min ISR 2)과 정기 <code>OPTIMIZE</code>.</p></li><li><p>Silver에서 MongoDB 정제 데이터를 다시 만드는 재생성 작업.</p></li></ul>
+<h2 id="완료-점검">완료 점검</h2>
+<ul><li data-checked="false"><p><input type="checkbox" disabled> 토픽 5개 생성, <code>/v2/events</code> 수락·거부·DLQ 동작, 학습·업데이트 이벤트 분류</p></li><li data-checked="false"><p><input type="checkbox" disabled> Bronze 행 수 = Kafka 오프셋 합계</p></li><li data-checked="false"><p><input type="checkbox" disabled> Silver 중복 0, ID 충돌 격리</p></li><li data-checked="false"><p><input type="checkbox" disabled> Gold 1분·5분 집계와 경고, <code>rt_*</code> 컬렉션 갱신 평시 18초 이내</p></li><li data-checked="false"><p><input type="checkbox" disabled> 업데이트 진행 집계와 버전 보급률(<code>rt_updates</code>, <code>rt_versions</code>)</p></li><li data-checked="false"><p><input type="checkbox" disabled> <code>launcher.exe</code> 전달, 플레이어 ID 환경 변수 전달</p></li><li data-checked="false"><p><input type="checkbox" disabled> 강제 종료 후 재시작 시 행 수 일치, 타임 트래블 시연</p></li><li data-checked="false"><p><input type="checkbox" disabled> 부하 시험 결과 기록</p></li></ul>
+
+</body></html>
