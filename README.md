@@ -253,3 +253,7 @@ flowchart LR
 | [구조 비교와 최적화](docs/presentation/NODEVERSE_파이프라인_구조비교_최적화.md) | 처음 구조와 현재 구조, 1~8차 보완 수치 |
 | [게임](game/README.md) · [파이프라인](pipeline/README.md) · [서버](server/README.md) | 파트별 설명서 |
 | [문서 목차](docs/README.md) | 보고서·변경 기록·아키텍처 그림 전체 |
+
+---
+
+**개발 기록** · [블로그에서 보기](https://kingdoms1212.tistory.com/category/%ED%94%84%EB%A1%9C%EC%A0%9D%ED%8A%B8/%5BNODEVERSE%5D%20%EC%BD%94%EB%94%B1%EC%A7%80%20%ED%95%99%EC%8A%B5%20%ED%8C%8C%EC%9D%B4%ED%94%84%EB%9D%BC%EC%9D%B8)
